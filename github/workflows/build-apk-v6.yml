@@ -1,4 +1,4 @@
-name: Gerar APK Copiloto 99 Moto
+name: Gerar APK Copiloto
 
 on:
   push:
