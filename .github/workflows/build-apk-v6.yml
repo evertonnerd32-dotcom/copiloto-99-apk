@@ -8,8 +8,7 @@ build-apk:
 runs-on: ubuntu-latest
 steps:
 - name: Criar projeto Android completo
-run: |
-mkdir -p "app/src/main/java/com/copiloto99moto"
+run: |mkdir -p "app/src/main/java/com/copiloto99moto"
 cat <<'COPILOTO_EOF' > "app/src/main/java/com/copiloto99moto/MainActivity.kt"
 package com.copiloto99moto
 ​import android.Manifest
