@@ -1,0 +1,2412 @@
+name: Gerar APK Copiloto 99 Moto
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Criar projeto Android completo
+        run: |
+          mkdir -p "app/src/main/java/com/copiloto99moto"
+          cat <<'COPILOTO_EOF' > "app/src/main/java/com/copiloto99moto/MainActivity.kt"
+          package com.copiloto99moto
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.layout.fillMaxSize
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.Surface
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Modifier
+          import androidx.core.content.ContextCompat
+          import androidx.lifecycle.Lifecycle
+          import androidx.lifecycle.LifecycleEventObserver
+          import androidx.lifecycle.compose.LocalLifecycleOwner
+          import com.copiloto99moto.data.CopilotoPreferences
+          import com.copiloto99moto.domain.RideInput
+          import com.copiloto99moto.service.CopilotoAccessibilityService
+          import com.copiloto99moto.service.LiveScreenReaderService
+          import com.copiloto99moto.service.VoiceNotifier
+          import com.copiloto99moto.ui.MainScreen
+          import com.copiloto99moto.ui.SettingsScreen
+          import com.copiloto99moto.ui.theme.CopilotoTheme
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val prefs = CopilotoPreferences(applicationContext)
+
+                  setContent {
+                      CopilotoTheme {
+                          Surface(
+                              modifier = Modifier.fillMaxSize(),
+                              color = MaterialTheme.colorScheme.background
+                          ) {
+                              var currentScreen by remember { mutableStateOf("main") }
+                              var settings by remember { mutableStateOf(prefs.load()) }
+                              var isAccessibilityOn by remember { mutableStateOf(false) }
+                              var isOverlayAllowed by remember { mutableStateOf(false) }
+                              var isServiceConnected by remember { mutableStateOf(CopilotoAccessibilityService.isConnected) }
+                              var isLiveOcrRunning by remember { mutableStateOf(LiveScreenReaderService.isRunning) }
+                              var currentAppName by remember { mutableStateOf(CopilotoAccessibilityService.currentForegroundPackage) }
+                              var lastDebugText by remember { mutableStateOf(CopilotoAccessibilityService.lastDebugText) }
+                              var copilotEnabled by remember { mutableStateOf(prefs.isCopilotEnabled()) }
+                              var dailySummary by remember { mutableStateOf(prefs.loadDailySummary()) }
+
+                              val screenCaptureLauncher = rememberLauncherForActivityResult(
+                                  contract = ActivityResultContracts.StartActivityForResult()
+                              ) { result ->
+                                  if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+                                      prefs.setCopilotEnabled(true)
+                                      copilotEnabled = true
+                                      CopilotoAccessibilityService.setActive(true)
+                                      LiveScreenReaderService.start(
+                                          context = this@MainActivity,
+                                          resultCode = result.resultCode,
+                                          data = result.data!!
+                                      )
+                                      isLiveOcrRunning = true
+                                      CopilotoAccessibilityService.lastDebugText = "Leitura ao vivo iniciada! Pode abrir a 99."
+                                      lastDebugText = CopilotoAccessibilityService.lastDebugText
+                                  } else {
+                                      CopilotoAccessibilityService.lastDebugText = "Compartilhamento de tela cancelado."
+                                      lastDebugText = CopilotoAccessibilityService.lastDebugText
+                                  }
+                              }
+
+                              val notifPermLauncher = rememberLauncherForActivityResult(
+                                  contract = ActivityResultContracts.RequestPermission()
+                              ) {
+                                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                  screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
+                              }
+
+                              val requestLiveScreenCapture: () -> Unit = {
+                                  if (!isOverlayAllowed) {
+                                      val intent = Intent(
+                                          Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                          Uri.parse("package:$packageName")
+                                      )
+                                      startActivity(intent)
+                                  } else if (
+                                      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                      ContextCompat.checkSelfPermission(
+                                          this@MainActivity,
+                                          Manifest.permission.POST_NOTIFICATIONS
+                                      ) != PackageManager.PERMISSION_GRANTED
+                                  ) {
+                                      notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                  } else {
+                                      val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                      screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
+                                  }
+                              }
+
+                              val lifecycleOwner = LocalLifecycleOwner.current
+                              DisposableEffect(lifecycleOwner) {
+                                  val observer = LifecycleEventObserver { _, event ->
+                                      if (event == Lifecycle.Event.ON_RESUME) {
+                                          isAccessibilityOn = CopilotoAccessibilityService.isEnabled(this@MainActivity)
+                                          isOverlayAllowed = Settings.canDrawOverlays(this@MainActivity)
+                                          isServiceConnected = CopilotoAccessibilityService.isConnected
+                                          isLiveOcrRunning = LiveScreenReaderService.isRunning
+                                          currentAppName = CopilotoAccessibilityService.currentForegroundPackage
+                                          lastDebugText = CopilotoAccessibilityService.lastDebugText
+                                          dailySummary = prefs.loadDailySummary()
+                                      }
+                                  }
+                                  lifecycleOwner.lifecycle.addObserver(observer)
+                                  onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                              }
+
+                              // Atualiza diagnóstico e resumo do dia ao vivo enquanto o app está aberto
+                              LaunchedEffect(Unit) {
+                                  while (true) {
+                                      isServiceConnected = CopilotoAccessibilityService.isConnected
+                                      isLiveOcrRunning = LiveScreenReaderService.isRunning
+                                      currentAppName = CopilotoAccessibilityService.currentForegroundPackage
+                                      lastDebugText = CopilotoAccessibilityService.lastDebugText
+                                      isAccessibilityOn = CopilotoAccessibilityService.isEnabled(this@MainActivity)
+                                      isOverlayAllowed = Settings.canDrawOverlays(this@MainActivity)
+                                      dailySummary = prefs.loadDailySummary()
+                                      kotlinx.coroutines.delay(1000L)
+                                  }
+                              }
+
+                              if (currentScreen == "settings") {
+                                  SettingsScreen(
+                                      initialSettings = settings,
+                                      onSave = { updated ->
+                                          settings = updated
+                                          prefs.save(updated)
+                                          currentScreen = "main"
+                                      },
+                                      onBack = { currentScreen = "main" }
+                                  )
+                              } else {
+                                  MainScreen(
+                                      settings = settings,
+                                      copilotEnabled = copilotEnabled,
+                                      accessibilityGranted = isAccessibilityOn,
+                                      overlayGranted = isOverlayAllowed,
+                                      serviceConnected = isServiceConnected,
+                                      liveOcrRunning = isLiveOcrRunning,
+                                      currentAppName = currentAppName,
+                                      lastDebugText = lastDebugText,
+                                      dailySummary = dailySummary,
+                                      onToggleCopilot = {
+                                          if (!isOverlayAllowed) {
+                                              val intent = Intent(
+                                                  Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                                  Uri.parse("package:$packageName")
+                                              )
+                                              startActivity(intent)
+                                              return@MainScreen
+                                          }
+                                          val next = !copilotEnabled
+                                          copilotEnabled = next
+                                          prefs.setCopilotEnabled(next)
+                                          CopilotoAccessibilityService.setActive(next)
+                                          if (!next) {
+                                              LiveScreenReaderService.stop(this@MainActivity)
+                                              isLiveOcrRunning = false
+                                              CopilotoAccessibilityService.resetAlertState()
+                                              CopilotoAccessibilityService.lastDebugText = "Copiloto desligado."
+                                          } else {
+                                              CopilotoAccessibilityService.resetAlertState()
+                                              CopilotoAccessibilityService.lastDebugText = "Copiloto ligado! Aguardando tela da 99."
+                                              if (settings.voiceEnabled) {
+                                                  val speaker = VoiceNotifier(applicationContext)
+                                                  speaker.speak("Copiloto ligado.")
+                                                  android.os.Handler(android.os.Looper.getMainLooper())
+                                                      .postDelayed({ speaker.shutdown() }, 3_000L)
+                                              }
+                                              if (!isLiveOcrRunning) {
+                                                  requestLiveScreenCapture()
+                                              }
+                                          }
+                                      },
+                                      onToggleLiveOcr = {
+                                          if (isLiveOcrRunning) {
+                                              LiveScreenReaderService.stop(this@MainActivity)
+                                              isLiveOcrRunning = false
+                                              CopilotoAccessibilityService.lastDebugText = "Leitura ao vivo pausada."
+                                          } else {
+                                              requestLiveScreenCapture()
+                                          }
+                                      },
+                                      onTestMoto = {
+                                          if (!isOverlayAllowed) {
+                                              val intent = Intent(
+                                                  Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                                  Uri.parse("package:$packageName")
+                                              )
+                                              startActivity(intent)
+                                          } else {
+                                              CopilotoAccessibilityService.triggerTest(
+                                                  this@MainActivity,
+                                                  settings,
+                                                  RideInput(54.89, 8.8, 37, hasRiskArea = true, serviceType = "MOTO"),
+                                                  null
+                                              )
+                                          }
+                                      },
+                                      onTestFood = {
+                                          if (!isOverlayAllowed) {
+                                              val intent = Intent(
+                                                  Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                                  Uri.parse("package:$packageName")
+                                              )
+                                              startActivity(intent)
+                                          } else {
+                                              CopilotoAccessibilityService.triggerTest(
+                                                  this@MainActivity,
+                                                  settings,
+                                                  RideInput(20.43, 11.2, 28, hasRiskArea = false, serviceType = "FOOD"),
+                                                  null
+                                              )
+                                          }
+                                      },
+                                      onUndoLastRide = {
+                                          prefs.undoLastCompletedRide()
+                                          dailySummary = prefs.loadDailySummary()
+                                      },
+                                      onResetDay = {
+                                          prefs.resetDailySummary()
+                                          dailySummary = prefs.loadDailySummary()
+                                      },
+                                      onOpenAccessibility = {
+                                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                      },
+                                      onOpenOverlayPermission = {
+                                          val intent = Intent(
+                                              Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                              Uri.parse("package:$packageName")
+                                          )
+                                          startActivity(intent)
+                                      },
+                                      onOpenBatterySettings = {
+                                          runCatching {
+                                              startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                          }
+                                      },
+                                      onOpenSettings = { currentScreen = "settings" }
+                                  )
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+          COPILOTO_EOF
+
+          mkdir -p "app/src/main/java/com/copiloto99moto/ui"
+          cat <<'COPILOTO_EOF' > "app/src/main/java/com/copiloto99moto/ui/MainScreen.kt"
+          package com.copiloto99moto.ui
+
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.Composable
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.style.TextAlign
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import com.copiloto99moto.data.CopilotoSettings
+          import com.copiloto99moto.data.DailySummary
+          import java.util.Locale
+
+          @Composable
+          fun MainScreen(
+              settings: CopilotoSettings,
+              copilotEnabled: Boolean,
+              accessibilityGranted: Boolean,
+              overlayGranted: Boolean,
+              serviceConnected: Boolean,
+              liveOcrRunning: Boolean,
+              currentAppName: String,
+              lastDebugText: String,
+              dailySummary: DailySummary,
+              onToggleCopilot: () -> Unit,
+              onToggleLiveOcr: () -> Unit,
+              onTestMoto: () -> Unit,
+              onTestFood: () -> Unit,
+              onUndoLastRide: () -> Unit,
+              onResetDay: () -> Unit,
+              onOpenAccessibility: () -> Unit,
+              onOpenOverlayPermission: () -> Unit,
+              onOpenBatterySettings: () -> Unit,
+              onOpenSettings: () -> Unit
+          ) {
+              val fuelPerKm = settings.fuelPricePerLiter / settings.consumptionKmPerLiter.coerceAtLeast(1.0)
+              val isRunning = copilotEnabled && overlayGranted && (liveOcrRunning || serviceConnected)
+
+              Column(
+                  modifier = Modifier
+                      .fillMaxSize()
+                      .verticalScroll(rememberScrollState())
+                      .padding(20.dp),
+                  verticalArrangement = Arrangement.spacedBy(12.dp)
+              ) {
+                  Text(
+                      text = "Copiloto 99 Moto v3.0",
+                      fontSize = 28.sp,
+                      fontWeight = FontWeight.ExtraBold
+                  )
+                  Text(
+                      text = if (liveOcrRunning) {
+                          "LEITURA AO VIVO LIGADA! Pode abrir a 99 — só dispara quando aparecer corrida real."
+                      } else if (isRunning && serviceConnected) {
+                          "Acessibilidade ligada. Toque abaixo para ativar a leitura de tela ao vivo."
+                      } else {
+                          "Toque em LIGAR COPILOTO para compartilhar a tela com o leitor (lê direto no celular, sem internet)."
+                      },
+                      fontSize = 15.sp,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant
+                  )
+
+                  // Botão gigante para uso rápido na moto
+                  Button(
+                      onClick = onToggleCopilot,
+                      modifier = Modifier
+                          .fillMaxWidth()
+                          .height(92.dp),
+                      shape = RoundedCornerShape(24.dp),
+                      colors = ButtonDefaults.buttonColors(
+                          containerColor = if (isRunning) Color(0xFFB91C1C) else Color(0xFF047857),
+                          contentColor = Color.White
+                      )
+                  ) {
+                      Text(
+                          text = if (isRunning) "DESLIGAR COPILOTO" else "LIGAR COPILOTO",
+                          fontSize = 24.sp,
+                          fontWeight = FontWeight.ExtraBold,
+                          textAlign = TextAlign.Center
+                      )
+                  }
+
+                  // Botão de tela compartilhada ao vivo (MediaProjection + ML Kit OCR offline)
+                  Button(
+                      onClick = onToggleLiveOcr,
+                      modifier = Modifier
+                          .fillMaxWidth()
+                          .height(58.dp),
+                      shape = RoundedCornerShape(16.dp),
+                      colors = ButtonDefaults.buttonColors(
+                          containerColor = if (liveOcrRunning) Color(0xFF1F2937) else Color(0xFF0284C7),
+                          contentColor = Color.White
+                      )
+                  ) {
+                      Text(
+                          text = if (liveOcrRunning) "PARAR TELA AO VIVO (OCR)" else "ATIVAR TELA AO VIVO (OCR)",
+                          fontSize = 16.sp,
+                          fontWeight = FontWeight.ExtraBold,
+                          textAlign = TextAlign.Center
+                      )
+                  }
+
+                  // Botões de teste manual (99 Moto passageiro e 99 Food)
+                  Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      horizontalArrangement = Arrangement.spacedBy(10.dp)
+                  ) {
+                      Button(
+                          onClick = onTestMoto,
+                          modifier = Modifier
+                              .weight(1f)
+                              .height(54.dp),
+                          shape = RoundedCornerShape(16.dp),
+                          colors = ButtonDefaults.buttonColors(
+                              containerColor = Color(0xFFD97706),
+                              contentColor = Color.White
+                          )
+                      ) {
+                          Text("TESTAR 99 MOTO", fontSize = 14.sp, fontWeight = FontWeight.ExtraBold, textAlign = TextAlign.Center)
+                      }
+                      Button(
+                          onClick = onTestFood,
+                          modifier = Modifier
+                              .weight(1f)
+                              .height(54.dp),
+                          shape = RoundedCornerShape(16.dp),
+                          colors = ButtonDefaults.buttonColors(
+                              containerColor = Color(0xFF1F2937),
+                              contentColor = Color.White
+                          )
+                      ) {
+                          Text("TESTAR 99 FOOD", fontSize = 14.sp, fontWeight = FontWeight.ExtraBold, textAlign = TextAlign.Center)
+                      }
+                  }
+
+                  // Diagnóstico ao vivo para confirmar leitura na tela da 99
+                  Card(
+                      modifier = Modifier.fillMaxWidth(),
+                      shape = RoundedCornerShape(20.dp)
+                  ) {
+                      Column(
+                          modifier = Modifier.padding(16.dp),
+                          verticalArrangement = Arrangement.spacedBy(6.dp)
+                      ) {
+                          Text("Status do leitor", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                          Text(
+                              text = "Tela ao vivo (OCR): ${if (liveOcrRunning) "ATIVA" else "PARADA"}  ·  Bolha: ${if (overlayGranted) "OK" else "BLOQUEADA"}",
+                              fontSize = 14.sp,
+                              fontWeight = FontWeight.SemiBold,
+                              color = if (liveOcrRunning && overlayGranted) Color(0xFF047857) else Color(0xFFB45309)
+                          )
+                          Text(
+                              text = "Acessibilidade: ${if (serviceConnected) "CONECTADA" else if (accessibilityGranted) "REINICIE A CHAVE" else "DESLIGADA"}  ·  App: ${currentAppName.ifBlank { "-" }}",
+                              fontSize = 13.sp,
+                              color = MaterialTheme.colorScheme.onSurfaceVariant
+                          )
+                          Text(
+                              text = lastDebugText.ifBlank { "Última leitura: aguardando tela da 99..." },
+                              fontSize = 13.sp,
+                              color = MaterialTheme.colorScheme.onSurfaceVariant
+                          )
+                      }
+                  }
+
+                  // Resumo do dia: corridas finalizadas e dinheiro final
+                  Card(
+                      modifier = Modifier.fillMaxWidth(),
+                      shape = RoundedCornerShape(20.dp),
+                      colors = CardDefaults.cardColors(
+                          containerColor = Color(0xFFECFDF5)
+                      )
+                  ) {
+                      Column(
+                          modifier = Modifier.padding(16.dp),
+                          verticalArrangement = Arrangement.spacedBy(8.dp)
+                      ) {
+                          Text(
+                              text = "Resumo do dia",
+                              fontSize = 16.sp,
+                              fontWeight = FontWeight.ExtraBold,
+                              color = Color(0xFF065F46)
+                          )
+                          Row(
+                              modifier = Modifier.fillMaxWidth(),
+                              horizontalArrangement = Arrangement.SpaceBetween
+                          ) {
+                              Text("Corridas finalizadas", fontSize = 15.sp, color = Color(0xFF111315))
+                              Text(
+                                  text = "${dailySummary.count} (${String.format(Locale("pt", "BR"), "%.1f km", dailySummary.totalKm)})",
+                                  fontSize = 16.sp,
+                                  fontWeight = FontWeight.Bold,
+                                  color = Color(0xFF111315)
+                              )
+                          }
+                          Row(
+                              modifier = Modifier.fillMaxWidth(),
+                              horizontalArrangement = Arrangement.SpaceBetween
+                          ) {
+                              Text("Valor bruto do dia", fontSize = 15.sp, color = Color(0xFF111315))
+                              Text(
+                                  text = String.format(Locale("pt", "BR"), "R$ %.2f", dailySummary.grossTotal),
+                                  fontSize = 16.sp,
+                                  fontWeight = FontWeight.Bold,
+                                  color = Color(0xFF111315)
+                              )
+                          }
+                          Row(
+                              modifier = Modifier.fillMaxWidth(),
+                              horizontalArrangement = Arrangement.SpaceBetween
+                          ) {
+                              Text("Gasolina estimada", fontSize = 15.sp, color = Color(0xFF111315))
+                              Text(
+                                  text = String.format(Locale("pt", "BR"), "-R$ %.2f", dailySummary.fuelTotal),
+                                  fontSize = 16.sp,
+                                  fontWeight = FontWeight.Bold,
+                                  color = Color(0xFFB91C1C)
+                              )
+                          }
+                          HorizontalDivider(color = Color(0x33047857))
+                          Row(
+                              modifier = Modifier.fillMaxWidth(),
+                              horizontalArrangement = Arrangement.SpaceBetween
+                          ) {
+                              Text("Dinheiro líquido final", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = Color(0xFF047857))
+                              Text(
+                                  text = String.format(Locale("pt", "BR"), "R$ %.2f", dailySummary.netTotal),
+                                  fontSize = 20.sp,
+                                  fontWeight = FontWeight.ExtraBold,
+                                  color = Color(0xFF047857)
+                              )
+                          }
+                          if (dailySummary.count > 0) {
+                              Row(
+                                  modifier = Modifier.fillMaxWidth(),
+                                  horizontalArrangement = Arrangement.spacedBy(8.dp)
+                              ) {
+                                  OutlinedButton(
+                                      onClick = onUndoLastRide,
+                                      modifier = Modifier.weight(1f).height(44.dp)
+                                  ) {
+                                      Text("Desfazer última", fontSize = 13.sp, color = Color(0xFF111315))
+                                  }
+                                  OutlinedButton(
+                                      onClick = onResetDay,
+                                      modifier = Modifier.weight(1f).height(44.dp)
+                                  ) {
+                                      Text("Zerar dia", fontSize = 13.sp, color = Color(0xFFB91C1C))
+                                  }
+                              }
+                          }
+                      }
+                  }
+
+                  // Resumo salvo localmente
+                  Card(
+                      modifier = Modifier.fillMaxWidth(),
+                      shape = RoundedCornerShape(20.dp)
+                  ) {
+                      Column(
+                          modifier = Modifier.padding(16.dp),
+                          verticalArrangement = Arrangement.spacedBy(6.dp)
+                      ) {
+                          Text("Suas metas salvas", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                          Row(
+                              modifier = Modifier.fillMaxWidth(),
+                              horizontalArrangement = Arrangement.SpaceBetween
+                          ) {
+                              Text("Meta por hora", fontSize = 16.sp)
+                              Text(
+                                  text = String.format(Locale("pt", "BR"), "R$ %.2f/h", settings.targetHourlyRate),
+                                  fontSize = 18.sp,
+                                  fontWeight = FontWeight.Bold
+                              )
+                          }
+                          Row(
+                              modifier = Modifier.fillMaxWidth(),
+                              horizontalArrangement = Arrangement.SpaceBetween
+                          ) {
+                              Text("Custo gasolina", fontSize = 16.sp)
+                              Text(
+                                  text = String.format(Locale("pt", "BR"), "R$ %.2f/km", fuelPerKm),
+                                  fontSize = 18.sp,
+                                  fontWeight = FontWeight.Bold
+                              )
+                          }
+                      }
+                  }
+
+                  // Permissões / bateria
+                  Card(
+                      modifier = Modifier.fillMaxWidth(),
+                      shape = RoundedCornerShape(20.dp),
+                      colors = CardDefaults.cardColors(
+                          containerColor = MaterialTheme.colorScheme.surfaceVariant
+                      )
+                  ) {
+                      Column(
+                          modifier = Modifier.padding(16.dp),
+                          verticalArrangement = Arrangement.spacedBy(8.dp)
+                      ) {
+                          Text("Ajustes do celular", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                          if (!overlayGranted) {
+                              OutlinedButton(
+                                  onClick = onOpenOverlayPermission,
+                                  modifier = Modifier.fillMaxWidth().height(50.dp)
+                              ) {
+                                  Text("Ativar bolha sobre outros apps", fontSize = 15.sp)
+                              }
+                          }
+                          OutlinedButton(
+                              onClick = onOpenAccessibility,
+                              modifier = Modifier.fillMaxWidth().height(50.dp)
+                          ) {
+                              Text(
+                                  if (serviceConnected) "Revisar Acessibilidade" else "Ativar / Reiniciar Acessibilidade",
+                                  fontSize = 15.sp
+                              )
+                          }
+                          OutlinedButton(
+                              onClick = onOpenBatterySettings,
+                              modifier = Modifier.fillMaxWidth().height(50.dp)
+                          ) {
+                              Text("Desativar economia de bateria", fontSize = 15.sp)
+                          }
+                      }
+                  }
+
+                  OutlinedButton(
+                      onClick = onOpenSettings,
+                      modifier = Modifier.fillMaxWidth().height(58.dp),
+                      shape = RoundedCornerShape(16.dp)
+                  ) {
+                      Text("CONFIGURAÇÕES", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                  }
+
+                  Text(
+                      text = "Aviso: o Copiloto NÃO aceita corridas sozinho. Ele apenas calcula e avisa.",
+                      fontSize = 13.sp,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      textAlign = TextAlign.Center,
+                      modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
+                  )
+              }
+          }
+          COPILOTO_EOF
+
+          mkdir -p "app/src/main/java/com/copiloto99moto/ui"
+          cat <<'COPILOTO_EOF' > "app/src/main/java/com/copiloto99moto/ui/SettingsScreen.kt"
+          package com.copiloto99moto.ui
+
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.text.KeyboardOptions
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.text.TextStyle
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.input.KeyboardType
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import com.copiloto99moto.data.CopilotoSettings
+
+          @Composable
+          fun SettingsScreen(
+              initialSettings: CopilotoSettings,
+              onSave: (CopilotoSettings) -> Unit,
+              onBack: () -> Unit
+          ) {
+              var fuelPriceText by remember { mutableStateOf(initialSettings.fuelPricePerLiter.toString().replace('.', ',')) }
+              var consumptionText by remember { mutableStateOf(initialSettings.consumptionKmPerLiter.toString().replace('.', ',')) }
+              var targetHourlyText by remember { mutableStateOf(initialSettings.targetHourlyRate.toString().replace('.', ',')) }
+              var minPerKmText by remember { mutableStateOf(initialSettings.minPerKmRate.toString().replace('.', ',')) }
+              var voiceEnabled by remember { mutableStateOf(initialSettings.voiceEnabled) }
+
+              fun parseBrDouble(raw: String, fallback: Double): Double {
+                  return raw.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it > 0 } ?: fallback
+              }
+
+              Column(
+                  modifier = Modifier
+                      .fillMaxSize()
+                      .padding(20.dp),
+                  verticalArrangement = Arrangement.SpaceBetween
+              ) {
+                  Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                      Text(
+                          text = "Configurações",
+                          fontSize = 30.sp,
+                          fontWeight = FontWeight.ExtraBold
+                      )
+
+                      OutlinedTextField(
+                          value = fuelPriceText,
+                          onValueChange = { fuelPriceText = it },
+                          label = { Text("Preço da gasolina (R$/litro)", fontSize = 16.sp) },
+                          textStyle = TextStyle(fontSize = 24.sp, fontWeight = FontWeight.Bold),
+                          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                          singleLine = true,
+                          modifier = Modifier.fillMaxWidth()
+                      )
+
+                      OutlinedTextField(
+                          value = consumptionText,
+                          onValueChange = { consumptionText = it },
+                          label = { Text("Consumo da moto (km/l)", fontSize = 16.sp) },
+                          textStyle = TextStyle(fontSize = 24.sp, fontWeight = FontWeight.Bold),
+                          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                          singleLine = true,
+                          modifier = Modifier.fillMaxWidth()
+                      )
+
+                      OutlinedTextField(
+                          value = targetHourlyText,
+                          onValueChange = { targetHourlyText = it },
+                          label = { Text("Meta de ganho por hora (R$/h)", fontSize = 16.sp) },
+                          textStyle = TextStyle(fontSize = 24.sp, fontWeight = FontWeight.Bold),
+                          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                          singleLine = true,
+                          modifier = Modifier.fillMaxWidth()
+                      )
+
+                      OutlinedTextField(
+                          value = minPerKmText,
+                          onValueChange = { minPerKmText = it },
+                          label = { Text("Mínimo por km (R$/km)", fontSize = 16.sp) },
+                          textStyle = TextStyle(fontSize = 24.sp, fontWeight = FontWeight.Bold),
+                          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                          singleLine = true,
+                          modifier = Modifier.fillMaxWidth()
+                      )
+
+                      Row(
+                          modifier = Modifier.fillMaxWidth(),
+                          horizontalArrangement = Arrangement.SpaceBetween
+                      ) {
+                          Text("Falar alerta em voz alta", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                          Switch(checked = voiceEnabled, onCheckedChange = { voiceEnabled = it })
+                      }
+                  }
+
+                  Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                      Button(
+                          onClick = {
+                              onSave(
+                                  CopilotoSettings(
+                                      fuelPricePerLiter = parseBrDouble(fuelPriceText, 6.19),
+                                      consumptionKmPerLiter = parseBrDouble(consumptionText, 38.0),
+                                      targetHourlyRate = parseBrDouble(targetHourlyText, 35.0),
+                                      minPerKmRate = parseBrDouble(minPerKmText, 1.5),
+                                      voiceEnabled = voiceEnabled
+                                  )
+                              )
+                          },
+                          modifier = Modifier.fillMaxWidth().height(64.dp),
+                          shape = RoundedCornerShape(18.dp)
+                      ) {
+                          Text("SALVAR CONFIGURAÇÕES", fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
+                      }
+                      TextButton(
+                          onClick = onBack,
+                          modifier = Modifier.fillMaxWidth().height(48.dp)
+                      ) {
+                          Text("Voltar", fontSize = 16.sp)
+                      }
+                  }
+              }
+          }
+          COPILOTO_EOF
+
+          mkdir -p "app/src/main/java/com/copiloto99moto/service"
+          cat <<'COPILOTO_EOF' > "app/src/main/java/com/copiloto99moto/service/CopilotoAccessibilityService.kt"
+          package com.copiloto99moto.service
+
+          import android.accessibilityservice.AccessibilityService
+          import android.content.Context
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          import com.copiloto99moto.data.CopilotoPreferences
+          import com.copiloto99moto.data.CopilotoSettings
+          import com.copiloto99moto.domain.RideCalculator
+          import com.copiloto99moto.domain.RideInput
+
+          class CopilotoAccessibilityService : AccessibilityService() {
+
+              private lateinit var prefs: CopilotoPreferences
+              private lateinit var bubbleManager: FloatingBubbleManager
+              private lateinit var voiceNotifier: VoiceNotifier
+              private val mainHandler = Handler(Looper.getMainLooper())
+
+              private val pollRunnable = object : Runnable {
+                  override fun run() {
+                      runCatching { scan99WindowsOnly() }
+                      mainHandler.postDelayed(this, 1_500L)
+                  }
+              }
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  prefs = CopilotoPreferences(applicationContext)
+                  bubbleManager = FloatingBubbleManager(applicationContext)
+                  voiceNotifier = VoiceNotifier(applicationContext)
+                  isConnected = true
+                  activeFlag = prefs.isCopilotEnabled()
+                  lastDebugText = "Acessibilidade conectada. Só lê o app da 99."
+                  mainHandler.removeCallbacks(pollRunnable)
+                  mainHandler.postDelayed(pollRunnable, 1_500L)
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+                  val evtPkg = event?.packageName?.toString().orEmpty()
+                  if (evtPkg.isNotBlank() && evtPkg != packageName && evtPkg != "com.android.systemui") {
+                      currentForegroundPackage = evtPkg
+                  }
+                  if (!::prefs.isInitialized || !prefs.isCopilotEnabled()) return
+                  if (!is99Package(evtPkg) && !is99Package(currentForegroundPackage)) {
+                      markNoOfferVisible()
+                      return
+                  }
+                  runCatching { scan99WindowsOnly() }
+              }
+
+              // REGRA RÍGIDA ANTI-DISPARO FALSO:
+              // Lê EXCLUSIVAMENTE janelas pertencentes ao pacote oficial da 99 (nunca Chrome, AI Studio ou WhatsApp).
+              private fun scan99WindowsOnly() {
+                  if (!::prefs.isInitialized || !prefs.isCopilotEnabled()) return
+
+                  val candidateTexts = mutableListOf<String>()
+                  var saw99Window = false
+
+                  val activeRoot = runCatching { rootInActiveWindow }.getOrNull()
+                  if (activeRoot != null) {
+                      try {
+                          val pkg = activeRoot.packageName?.toString().orEmpty()
+                          if (pkg.isNotBlank() && pkg != packageName && pkg != "com.android.systemui") {
+                              currentForegroundPackage = pkg
+                          }
+                          if (is99Package(pkg)) {
+                              saw99Window = true
+                              val text = buildString { extractText(activeRoot, this) }
+                              if (text.isNotBlank()) candidateTexts.add(text)
+                          }
+                      } finally {
+                          safeRecycle(activeRoot)
+                      }
+                  }
+
+                  val windowList = runCatching { windows }.getOrNull().orEmpty()
+                  for (win in windowList) {
+                      val root = runCatching { win.root }.getOrNull() ?: continue
+                      try {
+                          val pkg = root.packageName?.toString().orEmpty()
+                          if (!is99Package(pkg)) continue
+                          saw99Window = true
+                          val text = buildString { extractText(root, this) }
+                          if (text.isNotBlank()) candidateTexts.add(text)
+                      } finally {
+                          safeRecycle(root)
+                      }
+                  }
+
+                  if (!saw99Window || candidateTexts.isEmpty()) {
+                      markNoOfferVisible()
+                      return
+                  }
+
+                  val combined = candidateTexts.joinToString("\n")
+                  processCapturedText(
+                      context = applicationContext,
+                      rawText = combined,
+                      sourceLabel = "Acessibilidade",
+                      bubbleManager = bubbleManager,
+                      voiceNotifier = voiceNotifier,
+                      requireStrict99Marker = false
+                  )
+              }
+
+              // Não aborta quando um nó pai reporta isVisibleToUser=false durante animação do card
+              private fun extractText(node: AccessibilityNodeInfo?, out: StringBuilder, depth: Int = 0) {
+                  if (node == null || depth > 40) return
+                  node.text?.let {
+                      if (it.isNotBlank()) out.append(it).append('\n')
+                  }
+                  node.contentDescription?.let {
+                      if (it.isNotBlank()) out.append(it).append('\n')
+                  }
+                  val count = node.childCount
+                  for (i in 0 until count) {
+                      val child = node.getChild(i) ?: continue
+                      try {
+                          extractText(child, out, depth + 1)
+                      } finally {
+                          safeRecycle(child)
+                      }
+                  }
+              }
+
+              @Suppress("DEPRECATION")
+              private fun safeRecycle(node: AccessibilityNodeInfo) {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                      runCatching { node.recycle() }
+                  }
+              }
+
+              override fun onInterrupt() {
+                  isConnected = false
+              }
+
+              override fun onDestroy() {
+                  isConnected = false
+                  mainHandler.removeCallbacks(pollRunnable)
+                  bubbleManager.hide()
+                  voiceNotifier.shutdown()
+                  super.onDestroy()
+              }
+
+              companion object {
+                  @Volatile
+                  private var activeFlag: Boolean = false
+
+                  @Volatile
+                  var isConnected: Boolean = false
+
+                  @Volatile
+                  var currentForegroundPackage: String = ""
+
+                  @Volatile
+                  var lastDebugText: String = "Aguardando pedido da 99..."
+
+                  @Volatile
+                  private var activeOfferSignature: String = ""
+
+                  @Volatile
+                  private var lastOfferSeenMs: Long = 0L
+
+                  @Volatile
+                  private var lastCompletionSignature: String = ""
+
+                  @Volatile
+                  private var lastCompletionTimeMs: Long = 0L
+
+                  @Volatile
+                  private var lastOfferedRide: RideInput? = null
+
+                  fun setActive(enabled: Boolean) {
+                      activeFlag = enabled
+                  }
+
+                  fun resetAlertState() {
+                      activeOfferSignature = ""
+                      lastOfferSeenMs = 0L
+                  }
+
+                  fun markNoOfferVisible() {
+                      val now = System.currentTimeMillis()
+                      if (activeOfferSignature.isNotEmpty() && now - lastOfferSeenMs > 4_500L) {
+                          activeOfferSignature = ""
+                      }
+                  }
+
+                  fun is99Package(pkg: String): Boolean {
+                      val lower = pkg.lowercase()
+                      return lower.contains("taxis99") ||
+                          lower.contains("app99") ||
+                          lower.contains("99driver") ||
+                          lower.contains("99app") ||
+                          lower.contains("didiglobal") ||
+                          lower.contains("didi") ||
+                          lower.contains("99food")
+                  }
+
+                  private fun isForeignUiText(lower: String): Boolean {
+                      return lower.contains("aistudio") ||
+                          lower.contains("github.com") ||
+                          lower.contains("build-apk") ||
+                          lower.contains("copiloto 99 moto") ||
+                          lower.contains("resumo do dia") ||
+                          lower.contains("status do leitor") ||
+                          lower.contains("testar 99 moto") ||
+                          lower.contains("testar 99 food") ||
+                          lower.contains("finalizei esta corrida") ||
+                          lower.contains("salva no resumo")
+                  }
+
+                  private fun hasStrong99RideMarker(lower: String): Boolean {
+                      val direct99Marker = lower.contains("entrega food") ||
+                          lower.contains("aceitar pedido") ||
+                          lower.contains("aceitar corrida") ||
+                          lower.contains("corrida longa") ||
+                          lower.contains("corrida curta") ||
+                          lower.contains("não afeta a ta") ||
+                          lower.contains("nao afeta a ta") ||
+                          lower.contains("distância total") ||
+                          lower.contains("distancia total") ||
+                          lower.contains("cartão verif") ||
+                          lower.contains("cartao verif")
+                      if (direct99Marker) return true
+
+                      val hasRidePaymentOrStats = lower.contains("min (") ||
+                          lower.contains("corridas") ||
+                          lower.contains("dinheiro") ||
+                          lower.contains("cartão") ||
+                          lower.contains("cartao") ||
+                          lower.contains("pix") ||
+                          lower.contains("incluídos") ||
+                          lower.contains("incluidos") ||
+                          lower.contains("aceitar")
+
+                      if (lower.contains("por km") && hasRidePaymentOrStats) return true
+                      if (lower.contains("aceitar") && (lower.contains("km") || lower.contains("min (") || lower.contains("min)"))) {
+                          return true
+                      }
+                      return false
+                  }
+
+                  private fun looksLikeCompletionScreen(lower: String): Boolean {
+                      val isHistory = lower.contains("histórico") ||
+                          lower.contains("historico") ||
+                          lower.contains("extrato") ||
+                          lower.contains("ganhos da semana") ||
+                          lower.contains("resumo de ganhos")
+                      if (isHistory) return false
+                      return lower.contains("corrida finalizada") ||
+                          lower.contains("corrida concluída") ||
+                          lower.contains("corrida concluida") ||
+                          lower.contains("viagem concluída") ||
+                          lower.contains("viagem concluida") ||
+                          lower.contains("entrega concluída") ||
+                          lower.contains("entrega concluida") ||
+                          lower.contains("entrega finalizada")
+                  }
+
+                  private fun extractPriceOnly(text: String): Double? {
+                      val m = Regex("""R\$\s*(\d{1,3}(?:\.\d{3})*,\d{1,2}|\d+(?:[.,]\d{1,2})?)""", RegexOption.IGNORE_CASE).find(text) ?: return null
+                      val raw = m.groupValues[1].trim()
+                      return when {
+                          raw.contains(",") -> raw.replace(".", "").replace(",", ".").toDoubleOrNull()
+                          Regex("""\.\d{1,2}$""").containsMatchIn(raw) -> raw.toDoubleOrNull()
+                          else -> raw.replace(".", "").toDoubleOrNull()
+                      }
+                  }
+
+                  @Synchronized
+                  fun processCapturedText(
+                      context: Context,
+                      rawText: String,
+                      sourceLabel: String,
+                      bubbleManager: FloatingBubbleManager,
+                      voiceNotifier: VoiceNotifier,
+                      requireStrict99Marker: Boolean
+                  ) {
+                      val appCtx = context.applicationContext
+                      val prefs = CopilotoPreferences(appCtx)
+                      if (!prefs.isCopilotEnabled()) return
+
+                      val lower = rawText.lowercase()
+                      if (isForeignUiText(lower)) {
+                          markNoOfferVisible()
+                          return
+                      }
+
+                      if (requireStrict99Marker && !hasStrong99RideMarker(lower) && !looksLikeCompletionScreen(lower)) {
+                          markNoOfferVisible()
+                          return
+                      }
+
+                      val now = System.currentTimeMillis()
+                      val settings = prefs.load()
+
+                      // A) Tenta detectar tela de corrida/entrega FINALIZADA (ignora histórico/extrato)
+                      if (looksLikeCompletionScreen(lower)) {
+                          val compPrice = RideCalculator.parse99ScreenText(rawText)?.price
+                              ?: extractPriceOnly(rawText)
+                              ?: lastOfferedRide?.price
+                              ?: 0.0
+                          val compKm = lastOfferedRide?.distanceKm ?: 0.0
+                          if (compPrice > 0.0) {
+                              val compSig = "${compPrice}_${compKm}"
+                              if (compSig != lastCompletionSignature || now - lastCompletionTimeMs > 45_000L) {
+                                  lastCompletionSignature = compSig
+                                  lastCompletionTimeMs = now
+                                  val fuelPerKm = settings.fuelPricePerLiter / settings.consumptionKmPerLiter.coerceAtLeast(1.0)
+                                  val fuelCost = compKm * fuelPerKm
+                                  prefs.recordCompletedRide(compPrice, compKm, fuelCost)
+                                  val summary = prefs.loadDailySummary()
+                                  lastDebugText = "[$sourceLabel] Finalizada salva: R$ ${compPrice} · Hoje: ${summary.count} corridas"
+                                  if (settings.voiceEnabled) {
+                                      voiceNotifier.speak("Corrida finalizada salva no resumo do dia.")
+                                  }
+                                  lastOfferedRide = null
+                                  activeOfferSignature = ""
+                              }
+                          }
+                          return
+                      }
+
+                      // B) Analisa oferta de corrida chegando (99 Moto ou 99 Food)
+                      val ride = RideCalculator.parse99ScreenText(rawText)
+                      if (ride == null) {
+                          markNoOfferVisible()
+                          return
+                      }
+
+                      val signature = "${ride.price}_${ride.distanceKm}_${ride.durationMin}"
+                      lastOfferSeenMs = now
+                      // Só dispara UMA VEZ enquanto a mesma corrida estiver visível na tela (sem repetir a cada 6s!)
+                      if (signature == activeOfferSignature) return
+
+                      activeOfferSignature = signature
+                      lastOfferedRide = ride
+
+                      val analysis = RideCalculator.analyze(ride, settings)
+                      val tipo = if (ride.serviceType == "FOOD") "99 Food" else "99 Moto"
+                      val riscoTag = if (ride.hasRiskArea) " · ÁREA DE RISCO" else ""
+
+                      lastDebugText = "[$sourceLabel] $tipo: R$ ${ride.price} · ${ride.distanceKm} km · ${ride.durationMin} min$riscoTag → ${analysis.bubbleTitle}"
+
+                      bubbleManager.show(analysis) {
+                          prefs.recordCompletedRide(analysis.price, analysis.distanceKm, analysis.fuelCost)
+                          val summary = prefs.loadDailySummary()
+                          lastDebugText = "Salva hoje (${summary.count}): R$ ${String.format(java.util.Locale("pt", "BR"), "%.2f", summary.netTotal)} líq."
+                          if (settings.voiceEnabled) {
+                              voiceNotifier.speak("Corrida salva no resumo do dia.")
+                          }
+                      }
+
+                      if (settings.voiceEnabled) {
+                          voiceNotifier.speak(analysis.spokenMessage)
+                      }
+                      // IMPORTANTE: Nunca chamamos performAction(ACTION_CLICK) ou dispatchGesture().
+                  }
+
+                  fun triggerTest(
+                      context: Context,
+                      settings: CopilotoSettings,
+                      sampleRide: RideInput,
+                      overrideSpeech: String?
+                  ) {
+                      val appCtx = context.applicationContext
+                      val prefs = CopilotoPreferences(appCtx)
+                      val analysis = RideCalculator.analyze(sampleRide, settings)
+                      FloatingBubbleManager(appCtx).show(analysis) {
+                          prefs.recordCompletedRide(analysis.price, analysis.distanceKm, analysis.fuelCost)
+                          val summary = prefs.loadDailySummary()
+                          lastDebugText = "Salva hoje (${summary.count}): R$ ${String.format(java.util.Locale("pt", "BR"), "%.2f", summary.netTotal)} líq."
+                          if (settings.voiceEnabled) {
+                              val speaker = VoiceNotifier(appCtx)
+                              speaker.speak("Corrida salva no resumo do dia.")
+                              Handler(Looper.getMainLooper()).postDelayed({ speaker.shutdown() }, 4_000L)
+                          }
+                      }
+                      if (settings.voiceEnabled) {
+                          val speaker = VoiceNotifier(appCtx)
+                          speaker.speak(overrideSpeech ?: analysis.spokenMessage)
+                          Handler(Looper.getMainLooper()).postDelayed({ speaker.shutdown() }, 5_500L)
+                      }
+                      val tipo = if (sampleRide.serviceType == "FOOD") "99 Food" else "99 Moto"
+                      val riscoTag = if (sampleRide.hasRiskArea) " · ÁREA DE RISCO" else ""
+                      lastDebugText = "Teste $tipo OK: R$ ${sampleRide.price} · ${sampleRide.distanceKm} km$riscoTag → ${analysis.bubbleTitle}"
+                  }
+
+                  fun isEnabled(context: Context): Boolean {
+                      val enabledServices = Settings.Secure.getString(
+                          context.contentResolver,
+                          Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                      ) ?: return false
+                      val fullTarget = "${context.packageName}/${CopilotoAccessibilityService::class.java.name}"
+                      val shortTarget = "${context.packageName}/.service.CopilotoAccessibilityService"
+                      return enabledServices.contains(fullTarget, ignoreCase = true) ||
+                          enabledServices.contains(shortTarget, ignoreCase = true)
+                  }
+              }
+          }
+          COPILOTO_EOF
+
+          mkdir -p "app/src/main/java/com/copiloto99moto/service"
+          cat <<'COPILOTO_EOF' > "app/src/main/java/com/copiloto99moto/service/LiveScreenReaderService.kt"
+          package com.copiloto99moto.service
+
+          import android.app.Activity
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Bitmap
+          import android.graphics.PixelFormat
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.Image
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.HandlerThread
+          import android.os.IBinder
+          import android.os.Looper
+          import android.util.DisplayMetrics
+          import android.view.WindowManager
+          import com.copiloto99moto.MainActivity
+          import com.copiloto99moto.data.CopilotoPreferences
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import java.util.concurrent.atomic.AtomicBoolean
+
+          class LiveScreenReaderService : Service() {
+
+              private var mediaProjection: MediaProjection? = null
+              private var virtualDisplay: VirtualDisplay? = null
+              private var imageReader: ImageReader? = null
+              private var captureThread: HandlerThread? = null
+              private var captureHandler: Handler? = null
+              private val mainHandler = Handler(Looper.getMainLooper())
+              private val isProcessingFrame = AtomicBoolean(false)
+
+              private lateinit var bubbleManager: FloatingBubbleManager
+              private lateinit var voiceNotifier: VoiceNotifier
+              private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+
+              private var captureWidth = 720
+              private var captureHeight = 1280
+              private var captureDensity = 320
+
+              private val framePollRunnable = object : Runnable {
+                  override fun run() {
+                      if (!isRunning) return
+                      captureAndReadFrame()
+                      mainHandler.postDelayed(this, 950L)
+                  }
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  bubbleManager = FloatingBubbleManager(applicationContext)
+                  voiceNotifier = VoiceNotifier(applicationContext)
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopSelfClean()
+                      return START_NOT_STICKY
+                  }
+
+                  val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                      ?: Activity.RESULT_CANCELED
+                  val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      intent?.getParcelableExtra(EXTRA_RESULT_DATA)
+                  }
+
+                  if (resultCode != Activity.RESULT_OK || resultData == null) {
+                      stopSelfClean()
+                      return START_NOT_STICKY
+                  }
+
+                  createNotificationChannel()
+                  val notification = buildNotification()
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                          startForeground(
+                              NOTIFICATION_ID,
+                              notification,
+                              ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                          )
+                      } else {
+                          startForeground(NOTIFICATION_ID, notification)
+                      }
+                  } catch (t: Throwable) {
+                      CopilotoAccessibilityService.lastDebugText = "Sistema bloqueou captura ao vivo: ${t.javaClass.simpleName}"
+                      stopSelfClean()
+                      return START_NOT_STICKY
+                  }
+
+                  setupProjection(resultCode, resultData)
+                  return START_NOT_STICKY
+              }
+
+              private fun setupProjection(resultCode: Int, data: Intent) {
+                  releaseProjection()
+
+                  val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  val metrics = DisplayMetrics()
+                  @Suppress("DEPRECATION")
+                  wm.defaultDisplay.getRealMetrics(metrics)
+                  val scale = (720f / metrics.widthPixels.coerceAtLeast(1)).coerceAtMost(1f)
+                  captureWidth = (metrics.widthPixels * scale).toInt().coerceAtLeast(360)
+                  captureHeight = (metrics.heightPixels * scale).toInt().coerceAtLeast(640)
+                  captureDensity = (metrics.densityDpi * scale).toInt().coerceAtLeast(120)
+
+                  captureThread = HandlerThread("CopilotoScreenCapture").apply { start() }
+                  captureHandler = Handler(captureThread!!.looper)
+
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  val projection = mpm.getMediaProjection(resultCode, data) ?: run {
+                      CopilotoAccessibilityService.lastDebugText = "Falha ao iniciar captura de tela."
+                      stopSelfClean()
+                      return
+                  }
+
+                  // No Android 14+ é obrigatório registrar callback ANTES de criar o VirtualDisplay
+                  projection.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() {
+                          mainHandler.post { stopSelfClean() }
+                      }
+                  }, mainHandler)
+
+                  val reader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2)
+                  val display = projection.createVirtualDisplay(
+                      "Copiloto99LiveOCR",
+                      captureWidth,
+                      captureHeight,
+                      captureDensity,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                      reader.surface,
+                      null,
+                      captureHandler
+                  )
+
+                  mediaProjection = projection
+                  imageReader = reader
+                  virtualDisplay = display
+                  isRunning = true
+                  CopilotoAccessibilityService.lastDebugText = "Tela ao vivo (OCR) ativa! Aguardando corrida da 99."
+
+                  mainHandler.removeCallbacks(framePollRunnable)
+                  mainHandler.postDelayed(framePollRunnable, 1_500L)
+              }
+
+              private fun captureAndReadFrame() {
+                  val reader = imageReader ?: return
+                  if (!isProcessingFrame.compareAndSet(false, true)) return
+
+                  // Monitora a tela continuamente (inclusive card flutuante da 99 por cima do Waze/Maps),
+                  // só ignora quando não há imagem ou quando a própria tela do Copiloto está visível.
+                  val prefs = CopilotoPreferences(applicationContext)
+                  if (!prefs.isCopilotEnabled()) {
+                      CopilotoAccessibilityService.markNoOfferVisible()
+                      isProcessingFrame.set(false)
+                      return
+                  }
+
+                  val image = runCatching { reader.acquireLatestImage() }.getOrNull()
+                  if (image == null) {
+                      isProcessingFrame.set(false)
+                      return
+                  }
+
+                  val bitmap = try {
+                      imageToBitmap(image)
+                  } catch (_: Throwable) {
+                      null
+                  } finally {
+                      runCatching { image.close() }
+                  }
+
+                  if (bitmap == null) {
+                      isProcessingFrame.set(false)
+                      return
+                  }
+
+                  val inputImage = InputImage.fromBitmap(bitmap, 0)
+                  recognizer.process(inputImage)
+                      .addOnSuccessListener { visionText ->
+                          val text = visionText.text
+                          if (text.isNotBlank()) {
+                              CopilotoAccessibilityService.processCapturedText(
+                                  context = applicationContext,
+                                  rawText = text,
+                                  sourceLabel = "OCR",
+                                  bubbleManager = bubbleManager,
+                                  voiceNotifier = voiceNotifier,
+                                  requireStrict99Marker = true
+                              )
+                          } else {
+                              CopilotoAccessibilityService.markNoOfferVisible()
+                          }
+                      }
+                      .addOnCompleteListener {
+                          runCatching { bitmap.recycle() }
+                          isProcessingFrame.set(false)
+                      }
+              }
+
+              private fun imageToBitmap(image: Image): Bitmap {
+                  val plane = image.planes[0]
+                  val buffer = plane.buffer
+                  buffer.rewind()
+                  val pixelStride = plane.pixelStride
+                  val rowStride = plane.rowStride
+                  val rowPadding = rowStride - pixelStride * image.width
+                  val paddedBitmap = Bitmap.createBitmap(
+                      image.width + rowPadding / pixelStride,
+                      image.height,
+                      Bitmap.Config.ARGB_8888
+                  )
+                  paddedBitmap.copyPixelsFromBuffer(buffer)
+                  return if (rowPadding == 0) {
+                      paddedBitmap
+                  } else {
+                      val cropped = Bitmap.createBitmap(paddedBitmap, 0, 0, image.width, image.height)
+                      paddedBitmap.recycle()
+                      cropped
+                  }
+              }
+
+              private fun createNotificationChannel() {
+                  val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  val channel = NotificationChannel(
+                      CHANNEL_ID,
+                      "Leitura de tela ao vivo",
+                      NotificationManager.IMPORTANCE_LOW
+                  ).apply {
+                      description = "Lê corridas da 99 Moto e 99 Food ao vivo no próprio aparelho."
+                  }
+                  mgr.createNotificationChannel(channel)
+              }
+
+              private fun buildNotification(): Notification {
+                  val openApp = PendingIntent.getActivity(
+                      this,
+                      0,
+                      Intent(this, MainActivity::class.java),
+                      PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val stopIntent = PendingIntent.getService(
+                      this,
+                      1,
+                      Intent(this, LiveScreenReaderService::class.java).apply { action = ACTION_STOP },
+                      PendingIntent.FLAG_IMMUTABLE
+                  )
+                  return Notification.Builder(this, CHANNEL_ID)
+                      .setContentTitle("Copiloto 99 Moto — Monitorando 99")
+                      .setContentText("Aguardando corrida tocar na tela (leitura offline no celular).")
+                      .setSmallIcon(android.R.drawable.ic_menu_view)
+                      .setContentIntent(openApp)
+                      .addAction(
+                          Notification.Action.Builder(
+                              null,
+                              "Parar",
+                              stopIntent
+                          ).build()
+                      )
+                      .setOngoing(true)
+                      .build()
+              }
+
+              private fun releaseProjection() {
+                  mainHandler.removeCallbacks(framePollRunnable)
+                  runCatching { virtualDisplay?.release() }
+                  virtualDisplay = null
+                  runCatching { imageReader?.close() }
+                  imageReader = null
+                  runCatching { mediaProjection?.stop() }
+                  mediaProjection = null
+                  runCatching { captureThread?.quitSafely() }
+                  captureThread = null
+                  captureHandler = null
+              }
+
+              private fun stopSelfClean() {
+                  isRunning = false
+                  releaseProjection()
+                  bubbleManager.hide()
+                  stopForeground(STOP_FOREGROUND_REMOVE)
+                  stopSelf()
+              }
+
+              override fun onDestroy() {
+                  isRunning = false
+                  releaseProjection()
+                  runCatching { recognizer.close() }
+                  bubbleManager.hide()
+                  voiceNotifier.shutdown()
+                  super.onDestroy()
+              }
+
+              companion object {
+                  private const val CHANNEL_ID = "copiloto_live_ocr"
+                  private const val NOTIFICATION_ID = 9901
+                  private const val ACTION_STOP = "com.copiloto99moto.STOP_LIVE_OCR"
+                  private const val EXTRA_RESULT_CODE = "result_code"
+                  private const val EXTRA_RESULT_DATA = "result_data"
+
+                  @Volatile
+                  var isRunning: Boolean = false
+
+                  fun start(context: Context, resultCode: Int, data: Intent) {
+                      val intent = Intent(context, LiveScreenReaderService::class.java).apply {
+                          putExtra(EXTRA_RESULT_CODE, resultCode)
+                          putExtra(EXTRA_RESULT_DATA, data)
+                      }
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          context.startForegroundService(intent)
+                      } else {
+                          context.startService(intent)
+                      }
+                  }
+
+                  fun stop(context: Context) {
+                      if (!isRunning) return
+                      val intent = Intent(context, LiveScreenReaderService::class.java).apply {
+                          action = ACTION_STOP
+                      }
+                      context.startService(intent)
+                  }
+              }
+          }
+          COPILOTO_EOF
+
+          mkdir -p "app/src/main/java/com/copiloto99moto/domain"
+          cat <<'COPILOTO_EOF' > "app/src/main/java/com/copiloto99moto/domain/RideCalculator.kt"
+          package com.copiloto99moto.domain
+
+          import com.copiloto99moto.data.CopilotoSettings
+          import kotlin.math.max
+          import kotlin.math.roundToInt
+
+          enum class RideVerdict { GOOD, MEDIUM, BAD }
+
+          data class RideInput(
+              val price: Double,
+              val distanceKm: Double,
+              val durationMin: Int,
+              val hasRiskArea: Boolean = false,
+              val serviceType: String = "MOTO"
+          )
+
+          data class RideAnalysis(
+              val price: Double,
+              val distanceKm: Double,
+              val durationMin: Int,
+              val ratePerKm: Double,
+              val fuelCost: Double,
+              val netProfit: Double,
+              val netHourlyRate: Double,
+              val verdict: RideVerdict,
+              val bubbleTitle: String,
+              val spokenMessage: String,
+              val hasRiskArea: Boolean = false,
+              val serviceType: String = "MOTO"
+          )
+
+          object RideCalculator {
+              private val priceRegex = Regex("""R\$\s*(\d{1,3}(?:\.\d{3})*,\d{1,2}|\d+(?:[.,]\d{1,2})?)""", RegexOption.IGNORE_CASE)
+              private val perKmAfterPriceRegex = Regex("""^\s*(?:por\s*km|/km)\b""", RegexOption.IGNORE_CASE)
+              private val totalKmRegex = Regex("""(?:dist[aâ]ncia\s+total|total)\s*[:\-]?\s*(\d+(?:[.,]\d+)?)\s*km\b""", RegexOption.IGNORE_CASE)
+              private val kmRegex = Regex("""(\d+(?:[.,]\d+)?)\s*km\b""", RegexOption.IGNORE_CASE)
+              private val meterRegex = Regex("""(\d{2,4})\s*m\b""", RegexOption.IGNORE_CASE)
+              private val hourMinRegex = Regex("""(\d{1,2})\s*h(?:\s*(\d{1,2})\s*(?:min|m\b)?)?""", RegexOption.IGNORE_CASE)
+              private val minRegex = Regex("""(\d{1,3})\s*(?:min|minutos?)\b""", RegexOption.IGNORE_CASE)
+              private val riskAreaRegex = Regex("""[aá]rea\s+de\s+risco""", RegexOption.IGNORE_CASE)
+              private val foodRegex = Regex("""entrega\s+food|aceitar\s+pedido|99\s*food""", RegexOption.IGNORE_CASE)
+              private val dotDecimalRegex = Regex("""\.\d{1,2}$""")
+
+              private fun parseBrlNumber(rawNumber: String): Double? {
+                  val cleaned = rawNumber.trim()
+                  return when {
+                      cleaned.contains(",") -> cleaned.replace(".", "").replace(",", ".").toDoubleOrNull()
+                      dotDecimalRegex.containsMatchIn(cleaned) -> cleaned.toDoubleOrNull()
+                      else -> cleaned.replace(".", "").toDoubleOrNull()
+                  }
+              }
+
+              fun parse99ScreenText(rawText: String): RideInput? {
+                  val hasRiskArea = riskAreaRegex.containsMatchIn(rawText)
+                  val serviceType = if (foodRegex.containsMatchIn(rawText)) "FOOD" else "MOTO"
+
+                  // Ignora "R$2,20 por km" e corrige valores com ponto decimal ("R$15.50"); escolhe o MAIOR valor
+                  var bestPrice = 0.0
+                  for (match in priceRegex.findAll(rawText)) {
+                      val startAfter = (match.range.last + 1).coerceAtMost(rawText.length)
+                      val endAfter = (startAfter + 12).coerceAtMost(rawText.length)
+                      if (perKmAfterPriceRegex.containsMatchIn(rawText.substring(startAfter, endAfter))) continue
+
+                      val candidate = parseBrlNumber(match.groupValues[1]) ?: continue
+                      if (candidate in 1.0..999.0 && candidate > bestPrice) {
+                          bestPrice = candidate
+                      }
+                  }
+                  if (bestPrice <= 0.0) return null
+
+                  var totalKm = 0.0
+                  var foundDist = false
+                  val totalKmMatch = totalKmRegex.find(rawText)
+                  if (totalKmMatch != null) {
+                      val value = totalKmMatch.groupValues[1].replace(",", ".").toDoubleOrNull()
+                      if (value != null && value in 0.1..300.0) {
+                          totalKm = value
+                          foundDist = true
+                      }
+                  }
+                  if (!foundDist) {
+                      for (match in kmRegex.findAll(rawText)) {
+                          val value = match.groupValues[1].replace(",", ".").toDoubleOrNull() ?: continue
+                          if (value in 0.1..300.0) {
+                              totalKm += value
+                              foundDist = true
+                          }
+                      }
+                      for (match in meterRegex.findAll(rawText)) {
+                          val meters = match.groupValues[1].toDoubleOrNull() ?: continue
+                          if (meters in 50.0..9999.0) {
+                              totalKm += meters / 1000.0
+                              foundDist = true
+                          }
+                      }
+                  }
+
+                  var totalMin = 0
+                  var foundTime = false
+                  val hourTokens = mutableListOf<String>()
+                  for (match in hourMinRegex.findAll(rawText)) {
+                      val hrs = match.groupValues[1].toIntOrNull() ?: continue
+                      val extra = match.groupValues[2].toIntOrNull() ?: 0
+                      if (hrs in 1..12) {
+                          totalMin += hrs * 60 + extra
+                          hourTokens.add(match.value.lowercase())
+                          foundTime = true
+                      }
+                  }
+                  for (match in minRegex.findAll(rawText)) {
+                      val mins = match.groupValues[1].toIntOrNull() ?: continue
+                      val tokenLower = match.value.lowercase()
+                      val alreadyCaptured = hourTokens.any { it.contains(tokenLower) }
+                      if (!alreadyCaptured && mins in 1..360) {
+                          totalMin += mins
+                          foundTime = true
+                      }
+                  }
+
+                  if (!foundDist && !foundTime) return null
+                  val safeKm = if (foundDist) totalKm else 3.5
+                  val safeMin = if (foundTime) totalMin else max(6, (safeKm * 2.5).roundToInt())
+                  return RideInput(
+                      price = bestPrice,
+                      distanceKm = safeKm,
+                      durationMin = safeMin,
+                      hasRiskArea = hasRiskArea,
+                      serviceType = serviceType
+                  )
+              }
+
+              fun analyze(input: RideInput, settings: CopilotoSettings): RideAnalysis {
+                  val safeDist = max(0.1, input.distanceKm)
+                  val safeMin = max(1, input.durationMin)
+                  val fuelCostPerKm = settings.fuelPricePerLiter / max(1.0, settings.consumptionKmPerLiter)
+
+                  val fuelCost = safeDist * fuelCostPerKm
+                  val netProfit = input.price - fuelCost
+                  val ratePerKm = input.price / safeDist
+                  val netHourlyRate = netProfit / (safeMin / 60.0)
+
+                  val meetsHourlyGood = netHourlyRate >= settings.targetHourlyRate
+                  val meetsKmGood = ratePerKm >= settings.minPerKmRate
+                  val meetsHourlyMed = netHourlyRate >= settings.targetHourlyRate * 0.75
+                  val meetsKmMed = ratePerKm >= settings.minPerKmRate * 0.80
+
+                  val riskSuffix = if (input.hasRiskArea) " Atenção, área de risco!" else ""
+
+                  return when {
+                      meetsHourlyGood && meetsKmGood && netProfit > 0 -> RideAnalysis(
+                          input.price, safeDist, safeMin, ratePerKm, fuelCost, netProfit, netHourlyRate,
+                          RideVerdict.GOOD,
+                          "CORRIDA BOA, ACEITA",
+                          "Corrida boa, aceita!$riskSuffix",
+                          input.hasRiskArea,
+                          input.serviceType
+                      )
+                      netProfit > 0 && (meetsHourlyGood || (meetsHourlyMed && meetsKmMed)) -> RideAnalysis(
+                          input.price, safeDist, safeMin, ratePerKm, fuelCost, netProfit, netHourlyRate,
+                          RideVerdict.MEDIUM,
+                          "MAIS OU MENOS",
+                          "Corrida mais ou menos, avalia bem.$riskSuffix",
+                          input.hasRiskArea,
+                          input.serviceType
+                      )
+                      else -> RideAnalysis(
+                          input.price, safeDist, safeMin, ratePerKm, fuelCost, netProfit, netHourlyRate,
+                          RideVerdict.BAD,
+                          "NÃO COMPENSA, RECUSA",
+                          "Não compensa, recusa!$riskSuffix",
+                          input.hasRiskArea,
+                          input.serviceType
+                      )
+                  }
+              }
+          }
+          COPILOTO_EOF
+
+          mkdir -p "app/src/main/java/com/copiloto99moto/service"
+          cat <<'COPILOTO_EOF' > "app/src/main/java/com/copiloto99moto/service/FloatingBubbleManager.kt"
+          package com.copiloto99moto.service
+
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import com.copiloto99moto.domain.RideAnalysis
+          import com.copiloto99moto.domain.RideVerdict
+          import java.util.Locale
+
+          class FloatingBubbleManager(private val context: Context) {
+              private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+              private val handler = Handler(Looper.getMainLooper())
+              private var container: LinearLayout? = null
+              private var params: WindowManager.LayoutParams? = null
+              private val autoHide = Runnable { hide() }
+
+              private fun dp(value: Int): Int = TypedValue.applyDimension(
+                  TypedValue.COMPLEX_UNIT_DIP,
+                  value.toFloat(),
+                  context.resources.displayMetrics
+              ).toInt()
+
+              fun show(analysis: RideAnalysis, onFinalize: (() -> Unit)? = null) {
+                  handler.post {
+                      if (!Settings.canDrawOverlays(context)) return@post
+                      hideInternal()
+
+                      val bgColor = when (analysis.verdict) {
+                          RideVerdict.GOOD -> Color.parseColor("#047857")
+                          RideVerdict.MEDIUM -> Color.parseColor("#B45309")
+                          RideVerdict.BAD -> Color.parseColor("#B91C1C")
+                      }
+
+                      val shortVerdict = when (analysis.verdict) {
+                          RideVerdict.GOOD -> "ACEITA"
+                          RideVerdict.MEDIUM -> "AVALIA"
+                          RideVerdict.BAD -> "RECUSA"
+                      }
+
+                      val subLabel = when (analysis.verdict) {
+                          RideVerdict.GOOD -> "CORRIDA BOA"
+                          RideVerdict.MEDIUM -> "MAIS OU MENOS"
+                          RideVerdict.BAD -> "NÃO COMPENSA"
+                      }
+
+                      val screenWidth = context.resources.displayMetrics.widthPixels
+                      val bubbleWidth = (screenWidth - dp(24)).coerceAtMost(dp(380))
+
+                      val root = LinearLayout(context).apply {
+                          orientation = LinearLayout.VERTICAL
+                          setPadding(dp(20), dp(16), dp(20), dp(16))
+                          elevation = dp(12).toFloat()
+                          background = GradientDrawable().apply {
+                              setColor(bgColor)
+                              cornerRadius = dp(24).toFloat()
+                              setStroke(dp(4), Color.WHITE)
+                          }
+                      }
+
+                      // Cabeçalho gigante + botão fechar com área grande para luva
+                      val headerRow = LinearLayout(context).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          gravity = Gravity.CENTER_VERTICAL
+                      }
+
+                      val titleColumn = LinearLayout(context).apply {
+                          orientation = LinearLayout.VERTICAL
+                          layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                      }
+
+                      val servicePrefix = if (analysis.serviceType == "FOOD") "99 FOOD" else "99 MOTO"
+                      val eyebrow = TextView(context).apply {
+                          text = "$servicePrefix · $subLabel"
+                          setTextColor(Color.parseColor("#F4F5F7"))
+                          setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                          typeface = Typeface.DEFAULT_BOLD
+                      }
+
+                      val title = TextView(context).apply {
+                          text = shortVerdict
+                          setTextColor(Color.WHITE)
+                          setTextSize(TypedValue.COMPLEX_UNIT_SP, 36f)
+                          typeface = Typeface.DEFAULT_BOLD
+                      }
+
+                      titleColumn.addView(eyebrow)
+                      titleColumn.addView(title)
+
+                      val closeBtn = TextView(context).apply {
+                          text = "✕"
+                          setTextColor(Color.WHITE)
+                          setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+                          typeface = Typeface.DEFAULT_BOLD
+                          gravity = Gravity.CENTER
+                          minWidth = dp(48)
+                          minHeight = dp(48)
+                          background = GradientDrawable().apply {
+                              setColor(Color.parseColor("#33000000"))
+                              cornerRadius = dp(14).toFloat()
+                          }
+                          setOnClickListener { hide() }
+                      }
+
+                      headerRow.addView(titleColumn)
+                      headerRow.addView(closeBtn)
+
+                      val riskBanner = if (analysis.hasRiskArea) {
+                          TextView(context).apply {
+                              text = "⚠ ATENÇÃO: ÁREA DE RISCO"
+                              setTextColor(Color.WHITE)
+                              setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                              typeface = Typeface.DEFAULT_BOLD
+                              gravity = Gravity.CENTER
+                              setPadding(dp(12), dp(8), dp(12), dp(8))
+                              background = GradientDrawable().apply {
+                                  setColor(Color.parseColor("#88000000"))
+                                  cornerRadius = dp(12).toFloat()
+                                  setStroke(dp(2), Color.WHITE)
+                              }
+                              layoutParams = LinearLayout.LayoutParams(
+                                  LinearLayout.LayoutParams.MATCH_PARENT,
+                                  LinearLayout.LayoutParams.WRAP_CONTENT
+                              ).apply {
+                                  topMargin = dp(10)
+                              }
+                          }
+                      } else {
+                          null
+                      }
+
+                      val divider = View(context).apply {
+                          setBackgroundColor(Color.parseColor("#55FFFFFF"))
+                          layoutParams = LinearLayout.LayoutParams(
+                              LinearLayout.LayoutParams.MATCH_PARENT,
+                              dp(2)
+                          ).apply {
+                              topMargin = dp(12)
+                              bottomMargin = dp(12)
+                          }
+                      }
+
+                      val br = Locale("pt", "BR")
+                      val metricsRow = TextView(context).apply {
+                          text = String.format(
+                              br,
+                              "R$ %.2f/km   ·   R$ %.0f/h",
+                              analysis.ratePerKm,
+                              analysis.netHourlyRate
+                          )
+                          setTextColor(Color.WHITE)
+                          setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+                          typeface = Typeface.DEFAULT_BOLD
+                      }
+
+                      val profitText = TextView(context).apply {
+                          text = String.format(br, "Lucro: R$ %.2f", analysis.netProfit)
+                          setTextColor(Color.WHITE)
+                          setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+                          typeface = Typeface.DEFAULT_BOLD
+                          setPadding(0, dp(6), 0, 0)
+                      }
+
+                      root.addView(headerRow)
+                      riskBanner?.let { root.addView(it) }
+                      root.addView(divider)
+                      root.addView(metricsRow)
+                      root.addView(profitText)
+
+                      if (onFinalize != null) {
+                          var saved = false
+                          val finalizeBtn = TextView(context).apply {
+                              text = "✓  FINALIZEI ESTA CORRIDA"
+                              setTextColor(Color.parseColor("#111315"))
+                              setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                              typeface = Typeface.DEFAULT_BOLD
+                              gravity = Gravity.CENTER
+                              minHeight = dp(48)
+                              setPadding(dp(14), dp(10), dp(14), dp(10))
+                              background = GradientDrawable().apply {
+                                  setColor(Color.WHITE)
+                                  cornerRadius = dp(14).toFloat()
+                              }
+                              layoutParams = LinearLayout.LayoutParams(
+                                  LinearLayout.LayoutParams.MATCH_PARENT,
+                                  LinearLayout.LayoutParams.WRAP_CONTENT
+                              ).apply {
+                                  topMargin = dp(12)
+                              }
+                              setOnClickListener {
+                                  if (saved) return@setOnClickListener
+                                  saved = true
+                                  onFinalize()
+                                  text = "SALVA NO RESUMO DE HOJE!"
+                                  setTextColor(Color.WHITE)
+                                  background = GradientDrawable().apply {
+                                      setColor(Color.parseColor("#44000000"))
+                                      cornerRadius = dp(14).toFloat()
+                                      setStroke(dp(2), Color.WHITE)
+                                  }
+                              }
+                          }
+                          root.addView(finalizeBtn)
+                      }
+
+                      // Aparece por cima de QUALQUER app (99 Moto, Google Maps, Waze, etc.)
+                      val lp = WindowManager.LayoutParams(
+                          bubbleWidth,
+                          WindowManager.LayoutParams.WRAP_CONTENT,
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                              WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                          PixelFormat.TRANSLUCENT
+                      ).apply {
+                          gravity = Gravity.TOP or Gravity.START
+                          x = ((screenWidth - bubbleWidth) / 2).coerceAtLeast(dp(12))
+                          y = dp(90)
+                      }
+
+                      // Permite arrastar a bolha com o dedo sem sair da tela
+                      var initialX = 0
+                      var initialY = 0
+                      var initialTouchX = 0f
+                      var initialTouchY = 0f
+                      root.setOnTouchListener { _, event ->
+                          when (event.action) {
+                              MotionEvent.ACTION_DOWN -> {
+                                  initialX = lp.x
+                                  initialY = lp.y
+                                  initialTouchX = event.rawX
+                                  initialTouchY = event.rawY
+                                  true
+                              }
+                              MotionEvent.ACTION_MOVE -> {
+                                  val maxX = (screenWidth - bubbleWidth - dp(8)).coerceAtLeast(0)
+                                  val maxY = (context.resources.displayMetrics.heightPixels - dp(220)).coerceAtLeast(dp(48))
+                                  lp.x = (initialX + (event.rawX - initialTouchX).toInt()).coerceIn(dp(8), maxX)
+                                  lp.y = (initialY + (event.rawY - initialTouchY).toInt()).coerceIn(dp(36), maxY)
+                                  runCatching { windowManager.updateViewLayout(root, lp) }
+                                  true
+                              }
+                              else -> false
+                          }
+                      }
+
+                      runCatching {
+                          windowManager.addView(root, lp)
+                          container = root
+                          params = lp
+                      }
+
+                      handler.removeCallbacks(autoHide)
+                      handler.postDelayed(autoHide, 20_000L)
+                  }
+              }
+
+              fun hide() {
+                  handler.post { hideInternal() }
+              }
+
+              private fun hideInternal() {
+                  handler.removeCallbacks(autoHide)
+                  container?.let {
+                      runCatching { windowManager.removeView(it) }
+                  }
+                  container = null
+              }
+          }
+          COPILOTO_EOF
+
+          mkdir -p "app/src/main/java/com/copiloto99moto/service"
+          cat <<'COPILOTO_EOF' > "app/src/main/java/com/copiloto99moto/service/VoiceNotifier.kt"
+          package com.copiloto99moto.service
+
+          import android.content.Context
+          import android.speech.tts.TextToSpeech
+          import java.util.Locale
+
+          class VoiceNotifier(context: Context) : TextToSpeech.OnInitListener {
+              private var tts: TextToSpeech? = TextToSpeech(context.applicationContext, this)
+              private var ready = false
+              private var pendingMessage: String? = null
+
+              override fun onInit(status: Int) {
+                  if (status == TextToSpeech.SUCCESS) {
+                      val brResult = tts?.setLanguage(Locale("pt", "BR"))
+                      if (brResult == TextToSpeech.LANG_MISSING_DATA || brResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                          tts?.setLanguage(Locale.getDefault())
+                      }
+                      tts?.setSpeechRate(1.08f)
+                      ready = true
+                      pendingMessage?.let {
+                          pendingMessage = null
+                          speak(it)
+                      }
+                  }
+              }
+
+              fun speak(message: String) {
+                  if (!ready) {
+                      pendingMessage = message
+                      return
+                  }
+                  tts?.speak(message, TextToSpeech.QUEUE_FLUSH, null, "copiloto_alert")
+              }
+
+              fun shutdown() {
+                  tts?.stop()
+                  tts?.shutdown()
+                  tts = null
+              }
+          }
+          COPILOTO_EOF
+
+          mkdir -p "app/src/main/java/com/copiloto99moto/data"
+          cat <<'COPILOTO_EOF' > "app/src/main/java/com/copiloto99moto/data/CopilotoPreferences.kt"
+          package com.copiloto99moto.data
+
+          import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          data class CopilotoSettings(
+              val fuelPricePerLiter: Double = 6.19,
+              val consumptionKmPerLiter: Double = 38.0,
+              val targetHourlyRate: Double = 35.0,
+              val minPerKmRate: Double = 1.50,
+              val voiceEnabled: Boolean = true
+          )
+
+          data class DailySummary(
+              val count: Int = 0,
+              val grossTotal: Double = 0.0,
+              val fuelTotal: Double = 0.0,
+              val netTotal: Double = 0.0,
+              val totalKm: Double = 0.0
+          )
+
+          class CopilotoPreferences(context: Context) {
+              private val prefs = context.getSharedPreferences("copiloto_99_moto", Context.MODE_PRIVATE)
+
+              private fun todayKey(): String =
+                  SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+
+              fun load(): CopilotoSettings = CopilotoSettings(
+                  fuelPricePerLiter = prefs.getFloat("fuel_price", 6.19f).toDouble(),
+                  consumptionKmPerLiter = prefs.getFloat("consumption", 38.0f).toDouble(),
+                  targetHourlyRate = prefs.getFloat("target_hourly", 35.0f).toDouble(),
+                  minPerKmRate = prefs.getFloat("min_per_km", 1.50f).toDouble(),
+                  voiceEnabled = prefs.getBoolean("voice_enabled", true)
+              )
+
+              fun save(settings: CopilotoSettings) {
+                  prefs.edit()
+                      .putFloat("fuel_price", settings.fuelPricePerLiter.toFloat())
+                      .putFloat("consumption", settings.consumptionKmPerLiter.toFloat())
+                      .putFloat("target_hourly", settings.targetHourlyRate.toFloat())
+                      .putFloat("min_per_km", settings.minPerKmRate.toFloat())
+                      .putBoolean("voice_enabled", settings.voiceEnabled)
+                      .apply()
+              }
+
+              fun isCopilotEnabled(): Boolean = prefs.getBoolean("copilot_enabled", false)
+
+              fun setCopilotEnabled(enabled: Boolean) {
+                  prefs.edit().putBoolean("copilot_enabled", enabled).apply()
+              }
+
+              private fun readTodayArray(): JSONArray {
+                  val today = todayKey()
+                  val savedDate = prefs.getString("daily_date", "")
+                  if (savedDate != today) return JSONArray()
+                  val raw = prefs.getString("daily_rides_json", "[]") ?: "[]"
+                  return runCatching { JSONArray(raw) }.getOrDefault(JSONArray())
+              }
+
+              private fun writeTodayArray(arr: JSONArray) {
+                  prefs.edit()
+                      .putString("daily_date", todayKey())
+                      .putString("daily_rides_json", arr.toString())
+                      .apply()
+              }
+
+              fun recordCompletedRide(price: Double, distanceKm: Double, fuelCost: Double) {
+                  val arr = readTodayArray()
+                  val item = JSONObject().apply {
+                      put("price", price)
+                      put("km", distanceKm)
+                      put("fuel", fuelCost)
+                      put("ts", System.currentTimeMillis())
+                  }
+                  arr.put(item)
+                  writeTodayArray(arr)
+              }
+
+              fun undoLastCompletedRide() {
+                  val arr = readTodayArray()
+                  if (arr.length() == 0) return
+                  val next = JSONArray()
+                  for (i in 0 until arr.length() - 1) {
+                      next.put(arr.get(i))
+                  }
+                  writeTodayArray(next)
+              }
+
+              fun resetDailySummary() {
+                  writeTodayArray(JSONArray())
+              }
+
+              fun loadDailySummary(): DailySummary {
+                  val arr = readTodayArray()
+                  var gross = 0.0
+                  var fuel = 0.0
+                  var km = 0.0
+                  for (i in 0 until arr.length()) {
+                      val obj = arr.optJSONObject(i) ?: continue
+                      gross += obj.optDouble("price", 0.0)
+                      fuel += obj.optDouble("fuel", 0.0)
+                      km += obj.optDouble("km", 0.0)
+                  }
+                  return DailySummary(
+                      count = arr.length(),
+                      grossTotal = gross,
+                      fuelTotal = fuel,
+                      netTotal = gross - fuel,
+                      totalKm = km
+                  )
+              }
+          }
+          COPILOTO_EOF
+
+          mkdir -p "app/src/main"
+          cat <<'COPILOTO_EOF' > "app/src/main/AndroidManifest.xml"
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:label="Copiloto 99 Moto"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".service.LiveScreenReaderService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+
+                  <service
+                      android:name=".service.CopilotoAccessibilityService"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_service_config" />
+                  </service>
+              </application>
+          </manifest>
+          COPILOTO_EOF
+
+          mkdir -p "app/src/main/res/xml"
+          cat <<'COPILOTO_EOF' > "app/src/main/res/xml/accessibility_service_config.xml"
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowContentChanged|typeWindowStateChanged|typeViewTextChanged|typeWindowsChanged"
+              android:accessibilityFeedbackType="feedbackSpoken"
+              android:accessibilityFlags="flagIncludeNotImportantViews|flagReportViewIds|flagRetrieveInteractiveWindows"
+              android:canPerformGestures="false"
+              android:canRetrieveWindowContent="true"
+              android:description="@string/accessibility_description"
+              android:notificationTimeout="150" />
+          COPILOTO_EOF
+
+          mkdir -p "app/src/main/res/values"
+          cat <<'COPILOTO_EOF' > "app/src/main/res/values/strings.xml"
+          <resources>
+              <string name="app_name">Copiloto 99 Moto</string>
+              <string name="accessibility_description">Lê valor, distância e tempo das corridas da 99 Moto para calcular lucro líquido e avisar o motorista. Não aceita corridas automaticamente.</string>
+          </resources>
+          COPILOTO_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat <<'COPILOTO_EOF' > "app/src/main/res/drawable/ic_launcher_background.xml"
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#0B1A14"
+                  android:pathData="M0,0h108v108h-108z" />
+          </vector>
+          COPILOTO_EOF
+
+          mkdir -p "app/src/main/res/drawable"
+          cat <<'COPILOTO_EOF' > "app/src/main/res/drawable/ic_launcher_foreground.xml"
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:pathData="M54,27 L54,81"
+                  android:strokeColor="#22C55E"
+                  android:strokeLineCap="round"
+                  android:strokeWidth="6.5" />
+              <path
+                  android:fillColor="#00000000"
+                  android:pathData="M64.5,39.5 C64.5,35.5 59.8,33 54,33 C47.6,33 43,36.4 43,41.5 C43,46.8 47.4,49.5 54,52.2 C60.6,54.9 65,57.8 65,63.5 C65,69.2 60.2,73.5 54,73.5 C47.6,73.5 42.8,70 42.8,65.5"
+                  android:strokeColor="#22C55E"
+                  android:strokeLineCap="round"
+                  android:strokeLineJoin="round"
+                  android:strokeWidth="8" />
+          </vector>
+          COPILOTO_EOF
+
+          mkdir -p "app/src/main/res/mipmap-anydpi-v26"
+          cat <<'COPILOTO_EOF' > "app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml"
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          COPILOTO_EOF
+
+          mkdir -p "app/src/main/res/mipmap-anydpi-v26"
+          cat <<'COPILOTO_EOF' > "app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml"
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          COPILOTO_EOF
+
+          mkdir -p "app/src/main/java/com/copiloto99moto/ui/theme"
+          cat <<'COPILOTO_EOF' > "app/src/main/java/com/copiloto99moto/ui/theme/Theme.kt"
+          package com.copiloto99moto.ui.theme
+
+          import androidx.compose.foundation.isSystemInDarkTheme
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.darkColorScheme
+          import androidx.compose.material3.lightColorScheme
+          import androidx.compose.runtime.Composable
+          import androidx.compose.ui.graphics.Color
+
+          private val LightColors = lightColorScheme(
+              primary = Color(0xFFD97706),
+              onPrimary = Color.White,
+              background = Color(0xFFF4F5F7),
+              surface = Color.White,
+              onBackground = Color(0xFF111315),
+              onSurface = Color(0xFF111315)
+          )
+
+          private val DarkColors = darkColorScheme(
+              primary = Color(0xFFF59E0B),
+              onPrimary = Color(0xFF111315),
+              background = Color(0xFF0E1013),
+              surface = Color(0xFF16191F),
+              onBackground = Color(0xFFF4F5F7),
+              onSurface = Color(0xFFF4F5F7)
+          )
+
+          @Composable
+          fun CopilotoTheme(
+              darkTheme: Boolean = isSystemInDarkTheme(),
+              content: @Composable () -> Unit
+          ) {
+              MaterialTheme(
+                  colorScheme = if (darkTheme) DarkColors else LightColors,
+                  content = content
+              )
+          }
+          COPILOTO_EOF
+
+          mkdir -p "app"
+          cat <<'COPILOTO_EOF' > "app/build.gradle.kts"
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+
+          android {
+              namespace = "com.copiloto99moto"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.copiloto99moto"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 3
+                  versionName = "3.0"
+              }
+
+              buildFeatures {
+                  compose = true
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              val composeBom = platform("androidx.compose:compose-bom:2025.01.00")
+              implementation(composeBom)
+              implementation("androidx.core:core-ktx:1.15.0")
+              implementation("androidx.activity:activity-compose:1.10.0")
+              implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.ui:ui-tooling-preview")
+              implementation("com.google.mlkit:text-recognition:16.0.1")
+          }
+          COPILOTO_EOF
+
+          cat <<'COPILOTO_EOF' > "settings.gradle.kts"
+          pluginManagement {
+              repositories {
+                  google {
+                      content {
+                          includeGroupByRegex("com\\.android.*")
+                          includeGroupByRegex("com\\.google.*")
+                          includeGroupByRegex("androidx.*")
+                      }
+                  }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "Copiloto99Moto"
+          include(":app")
+          COPILOTO_EOF
+
+          cat <<'COPILOTO_EOF' > "build.gradle.kts"
+          plugins {
+              id("com.android.application") version "8.8.0" apply false
+              id("org.jetbrains.kotlin.android") version "2.1.0" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.1.0" apply false
+          }
+          COPILOTO_EOF
+
+          cat <<'COPILOTO_EOF' > "gradle.properties"
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          COPILOTO_EOF
+
+      - name: Configurar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Configurar Android SDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null || true
+
+      - name: Configurar Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Gerar APK de instalação (debug)
+        run: gradle assembleDebug --no-daemon
+
+      - name: Disponibilizar app-debug.apk para download
+        uses: actions/upload-artifact@v4
+        with:
+          name: Copiloto99Moto-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
