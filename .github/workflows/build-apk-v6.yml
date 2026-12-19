@@ -1,0 +1,557 @@
+name: Gerar APK Copiloto 99 Moto
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Criar projeto Android completo
+        run: |
+          set -e
+          mkdir -p "app/src/main/java/com/copiloto99moto"
+          cat <<'COPILOTO_EOF' > "app/src/main/java/com/copiloto99moto/MainActivity.kt"
+          package com.copiloto99moto
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.location.Location
+          import android.location.LocationManager
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.widget.Toast
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.layout.fillMaxSize
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.Surface
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Modifier
+          import androidx.core.content.ContextCompat
+          import androidx.lifecycle.Lifecycle
+          import androidx.lifecycle.LifecycleEventObserver
+          import androidx.lifecycle.compose.LocalLifecycleOwner
+          import com.copiloto99moto.data.CopilotoPreferences
+          import com.copiloto99moto.domain.RideCalculator
+          import com.copiloto99moto.domain.RideInput
+          import com.copiloto99moto.domain.RideVerdict
+          import com.copiloto99moto.service.CopilotoAccessibilityService
+          import com.copiloto99moto.service.LiveScreenReaderService
+          import com.copiloto99moto.service.VoiceNotifier
+          import com.copiloto99moto.ui.MainScreen
+          import com.copiloto99moto.ui.SettingsScreen
+          import com.copiloto99moto.ui.StatsScreen
+          import com.copiloto99moto.ui.theme.CopilotoTheme
+          import java.net.URLEncoder
+          import java.util.Locale
+
+          class MainActivity : ComponentActivity() {
+              private fun playQuickVerdict(verdict: RideVerdict, message: String, voiceEnabled: Boolean) {
+                  val speaker = VoiceNotifier(applicationContext)
+                  speaker.playVerdictTone(verdict)
+                  if (voiceEnabled) speaker.speakWithVerdict(message, verdict)
+                  Handler(Looper.getMainLooper()).postDelayed({ speaker.shutdown() }, 4_500L)
+              }
+
+              private fun playWarning(message: String, voiceEnabled: Boolean) {
+                  val speaker = VoiceNotifier(applicationContext)
+                  speaker.playWarningTone()
+                  if (voiceEnabled) Handler(Looper.getMainLooper()).postDelayed({ speaker.speak(message) }, 260L)
+                  Handler(Looper.getMainLooper()).postDelayed({ speaker.shutdown() }, 4_500L)
+              }
+
+              @SuppressLint("MissingPermission")
+              private fun getBestLastLocation(): Location? {
+                  val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                  val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)
+                  var best: Location? = null
+                  for (p in providers) {
+                      val loc = runCatching { lm.getLastKnownLocation(p) }.getOrNull() ?: continue
+                      if (best == null || loc.time > best.time) best = loc
+                  }
+                  return best
+              }
+
+              private fun sendFamilySos(contactName: String, rawPhone: String) {
+                  val loc = getBestLastLocation()
+                  val coordsText = if (loc != null) {
+                      val lat = String.format(Locale.US, "%.6f", loc.latitude)
+                      val lng = String.format(Locale.US, "%.6f", loc.longitude)
+                      "Minha localização agora: https://maps.google.com/?q=$lat,$lng"
+                  } else {
+                      "Não consegui o sinal exato do GPS agora, mas estou rodando na moto. Me liga se precisar!"
+                  }
+                  val greeting = if (contactName.isNotBlank()) "Oi $contactName, " else "Oi, "
+                  val message = "${greeting}estou enviando minha localização pelo Copiloto Moto SP. $coordsText"
+                  val digits = rawPhone.filter { it.isDigit() }
+                  val normalizedPhone = when {
+                      digits.length in 10..11 -> "55$digits"
+                      digits.length >= 12 -> digits
+                      else -> ""
+                  }
+                  val launched = if (normalizedPhone.isNotEmpty()) {
+                      val encoded = URLEncoder.encode(message, "UTF-8")
+                      val waIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$normalizedPhone?text=$encoded"))
+                      runCatching { startActivity(waIntent) }.isSuccess
+                  } else false
+                  if (!launched) {
+                      val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                          type = "text/plain"
+                          putExtra(Intent.EXTRA_TEXT, message)
+                      }
+                      runCatching { startActivity(Intent.createChooser(shareIntent, "Enviar localização para família")) }
+                          .onFailure { Toast.makeText(this, "Não foi possível abrir o compartilhamento.", Toast.LENGTH_SHORT).show() }
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val prefs = CopilotoPreferences(applicationContext)
+                  setContent {
+                      var currentScreen by remember { mutableStateOf("main") }
+                      var settings by remember { mutableStateOf(prefs.load()) }
+                      var isAccessibilityOn by remember { mutableStateOf(false) }
+                      var isOverlayAllowed by remember { mutableStateOf(false) }
+                      var isServiceConnected by remember { mutableStateOf(CopilotoAccessibilityService.isConnected) }
+                      var isLiveOcrRunning by remember { mutableStateOf(LiveScreenReaderService.isRunning) }
+                      var currentAppName by remember { mutableStateOf(CopilotoAccessibilityService.currentForegroundPackage) }
+                      var lastDebugText by remember { mutableStateOf(CopilotoAccessibilityService.lastDebugText) }
+                      var copilotEnabled by remember { mutableStateOf(prefs.isCopilotEnabled()) }
+                      var dailySummary by remember { mutableStateOf(prefs.loadDailySummary()) }
+                      var dailyHistory by remember { mutableStateOf(prefs.loadDailyHistory()) }
+                      var completedLog by remember { mutableStateOf(prefs.loadCompletedLog()) }
+                      var rejectedSummary by remember { mutableStateOf(prefs.loadTodayRejectedSummary()) }
+                      var lastAnalysis by remember { mutableStateOf(CopilotoAccessibilityService.lastAnalysis) }
+                      var idleElapsedMs by remember { mutableStateOf(prefs.getIdleElapsedMs()) }
+                      var waitStartMs by remember { mutableStateOf(0L) }
+                      var waitElapsedSec by remember { mutableStateOf(0) }
+                      var waitAlertFired by remember { mutableStateOf(false) }
+                      var breakAnchorMs by remember { mutableStateOf(dailySummary.shiftElapsedMs) }
+                      var breakAlertDue by remember { mutableStateOf(false) }
+
+                      val locationPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+                          sendFamilySos(settings.emergencyContactName, settings.emergencyContactPhone)
+                      }
+                      val triggerSos: () -> Unit = {
+                          val hasFine = ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                          val hasCoarse = ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                          if (hasFine || hasCoarse) sendFamilySos(settings.emergencyContactName, settings.emergencyContactPhone)
+                          else locationPermLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+                      }
+
+                      val screenCaptureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+                          if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+                              prefs.setCopilotEnabled(true); copilotEnabled = true; CopilotoAccessibilityService.setActive(true)
+                              LiveScreenReaderService.start(this@MainActivity, result.resultCode, result.data!!)
+                              isLiveOcrRunning = true
+                              CopilotoAccessibilityService.lastDebugText = "Leitura ao vivo iniciada! Pode abrir 99, iFood, Keeta ou Uber."
+                              lastDebugText = CopilotoAccessibilityService.lastDebugText
+                          } else {
+                              CopilotoAccessibilityService.lastDebugText = "Compartilhamento de tela cancelado."
+                              lastDebugText = CopilotoAccessibilityService.lastDebugText
+                          }
+                      }
+                      val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+                          val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                          screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
+                      }
+                      val requestLiveScreenCapture: () -> Unit = {
+                          if (!isOverlayAllowed) {
+                              startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                          } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                              ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                              notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                          } else {
+                              val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                              screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
+                          }
+                      }
+
+                      val lifecycleOwner = LocalLifecycleOwner.current
+                      DisposableEffect(lifecycleOwner) {
+                          val observer = LifecycleEventObserver { _, event ->
+                              if (event == Lifecycle.Event.ON_RESUME) {
+                                  isAccessibilityOn = CopilotoAccessibilityService.isEnabled(this@MainActivity)
+                                  isOverlayAllowed = Settings.canDrawOverlays(this@MainActivity)
+                                  isServiceConnected = CopilotoAccessibilityService.isConnected
+                                  isLiveOcrRunning = LiveScreenReaderService.isRunning
+                                  currentAppName = CopilotoAccessibilityService.currentForegroundPackage
+                                  lastDebugText = CopilotoAccessibilityService.lastDebugText
+                                  lastAnalysis = CopilotoAccessibilityService.lastAnalysis
+                                  dailySummary = prefs.loadDailySummary()
+                                  dailyHistory = prefs.loadDailyHistory()
+                                  completedLog = prefs.loadCompletedLog()
+                                  rejectedSummary = prefs.loadTodayRejectedSummary()
+                                  idleElapsedMs = prefs.getIdleElapsedMs()
+                              }
+                          }
+                          lifecycleOwner.lifecycle.addObserver(observer)
+                          onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                      }
+
+                      LaunchedEffect(Unit) {
+                          while (true) {
+                              val now = System.currentTimeMillis()
+                              isServiceConnected = CopilotoAccessibilityService.isConnected
+                              isLiveOcrRunning = LiveScreenReaderService.isRunning
+                              currentAppName = CopilotoAccessibilityService.currentForegroundPackage
+                              lastDebugText = CopilotoAccessibilityService.lastDebugText
+                              lastAnalysis = CopilotoAccessibilityService.lastAnalysis
+                              isAccessibilityOn = CopilotoAccessibilityService.isEnabled(this@MainActivity)
+                              isOverlayAllowed = Settings.canDrawOverlays(this@MainActivity)
+                              dailySummary = prefs.loadDailySummary()
+                              dailyHistory = prefs.loadDailyHistory()
+                              completedLog = prefs.loadCompletedLog()
+                              rejectedSummary = prefs.loadTodayRejectedSummary()
+                              idleElapsedMs = prefs.getIdleElapsedMs(now)
+                              if (waitStartMs > 0L) {
+                                  val elapsed = ((now - waitStartMs) / 1000L).toInt().coerceAtLeast(0)
+                                  waitElapsedSec = elapsed
+                                  val limitSec = settings.restaurantWaitAlertMin.coerceAtLeast(1) * 60
+                                  if (elapsed >= limitSec && !waitAlertFired) {
+                                      waitAlertFired = true
+                                      playWarning("Atenção! Restaurante demorando mais de ${settings.restaurantWaitAlertMin} minutos.", settings.voiceEnabled)
+                                  }
+                              } else waitElapsedSec = 0
+                              if (settings.breakReminderMinutes > 0 && dailySummary.shiftRunning) {
+                                  val deltaMin = ((dailySummary.shiftElapsedMs - breakAnchorMs) / 60_000L).toInt()
+                                  if (deltaMin >= settings.breakReminderMinutes && !breakAlertDue) {
+                                      breakAlertDue = true
+                                      playWarning("Hora de beber água e descansar alguns minutos!", settings.voiceEnabled)
+                                  }
+                              }
+                              kotlinx.coroutines.delay(1000L)
+                          }
+                      }
+
+                      CopilotoTheme(darkTheme = settings.darkMode) {
+                          Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                              when (currentScreen) {
+                                  "settings" -> SettingsScreen(
+                                      initialSettings = settings,
+                                      onSave = { updated -> settings = updated; prefs.save(updated); currentScreen = "main" },
+                                      onTestVerdictSound = { verdict ->
+                                          val msg = when (verdict) {
+                                              RideVerdict.GOOD -> "Corrida boa, aceita!"
+                                              RideVerdict.MEDIUM -> "Corrida mais ou menos, avalia bem."
+                                              RideVerdict.BAD -> "Não compensa, recusa!"
+                                          }
+                                          playQuickVerdict(verdict, msg, true)
+                                      },
+                                      onBack = { currentScreen = "main" }
+                                  )
+                                  "stats" -> StatsScreen(completedLog = completedLog, onBack = { currentScreen = "main" })
+                                  else -> MainScreen(
+                                      settings = settings, copilotEnabled = copilotEnabled, accessibilityGranted = isAccessibilityOn,
+                                      overlayGranted = isOverlayAllowed, serviceConnected = isServiceConnected, liveOcrRunning = isLiveOcrRunning,
+                                      currentAppName = currentAppName, lastDebugText = lastDebugText, lastAnalysis = lastAnalysis,
+                                      dailySummary = dailySummary, dailyHistory = dailyHistory, rejectedSummary = rejectedSummary,
+                                      idleElapsedMs = idleElapsedMs, waitRunning = waitStartMs > 0L, waitElapsedSec = waitElapsedSec,
+                                      waitAlertFired = waitAlertFired, breakAlertDue = breakAlertDue,
+                                      onToggleCopilot = {
+                                          if (!isOverlayAllowed) {
+                                              startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                                              return@MainScreen
+                                          }
+                                          val next = !copilotEnabled; copilotEnabled = next; prefs.setCopilotEnabled(next); CopilotoAccessibilityService.setActive(next)
+                                          if (!next) {
+                                              LiveScreenReaderService.stop(this@MainActivity); isLiveOcrRunning = false
+                                              CopilotoAccessibilityService.resetAlertState(); CopilotoAccessibilityService.lastDebugText = "Copiloto desligado."
+                                          } else {
+                                              CopilotoAccessibilityService.resetAlertState(); prefs.markActivityNow()
+                                              CopilotoAccessibilityService.lastDebugText = "Copiloto ligado! Aguardando corrida."
+                                              if (!dailySummary.shiftRunning && dailySummary.shiftElapsedMs == 0L) {
+                                                  prefs.startShift(); dailySummary = prefs.loadDailySummary(); breakAnchorMs = 0L
+                                              }
+                                              if (settings.voiceEnabled) {
+                                                  val speaker = VoiceNotifier(applicationContext); speaker.speak("Copiloto ligado.")
+                                                  Handler(Looper.getMainLooper()).postDelayed({ speaker.shutdown() }, 3_000L)
+                                              }
+                                              if (!isLiveOcrRunning) requestLiveScreenCapture()
+                                          }
+                                      },
+                                      onToggleLiveOcr = {
+                                          if (isLiveOcrRunning) {
+                                              LiveScreenReaderService.stop(this@MainActivity); isLiveOcrRunning = false
+                                              CopilotoAccessibilityService.lastDebugText = "Leitura ao vivo pausada."
+                                          } else requestLiveScreenCapture()
+                                      },
+                                      onToggleRainMode = {
+                                          val updated = settings.copy(rainMode = !settings.rainMode); settings = updated; prefs.save(updated)
+                                          if (updated.rainMode && settings.voiceEnabled) playWarning("Modo chuva ativado. Só compensa corrida pagando bem.", true)
+                                      },
+                                      onToggleDarkMode = {
+                                          val updated = settings.copy(darkMode = !settings.darkMode); settings = updated; prefs.save(updated)
+                                      },
+                                      onToggleWaitTimer = {
+                                          if (waitStartMs > 0L) { waitStartMs = 0L; waitElapsedSec = 0; waitAlertFired = false }
+                                          else { waitStartMs = System.currentTimeMillis(); waitElapsedSec = 0; waitAlertFired = false }
+                                      },
+                                      onConfirmBreak = {
+                                          breakAnchorMs = dailySummary.shiftElapsedMs; breakAlertDue = false
+                                          Toast.makeText(this@MainActivity, "Ótimo! Bom descanso e hidrate-se.", Toast.LENGTH_SHORT).show()
+                                      },
+                                      onSendSos = triggerSos,
+                                      onTestMoto = {
+                                          if (!isOverlayAllowed) startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                                          else {
+                                              CopilotoAccessibilityService.triggerTest(this@MainActivity, settings,
+                                                  RideInput(54.89, 8.8, 37, hasRiskArea = true, hasToll = true, serviceType = "MOTO",
+                                                      destination = "Estação Prefeito Saladino", rawText = "99 Moto Pedágio Área de risco"), null)
+                                              lastAnalysis = CopilotoAccessibilityService.lastAnalysis
+                                          }
+                                      },
+                                      onTestFood = {
+                                          if (!isOverlayAllowed) startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                                          else {
+                                              CopilotoAccessibilityService.triggerTest(this@MainActivity, settings,
+                                                  RideInput(20.43, 11.2, 28, hasRiskArea = false, serviceType = "FOOD", destination = "Melissa Bolos & Salgados"), null)
+                                              lastAnalysis = CopilotoAccessibilityService.lastAnalysis
+                                          }
+                                      },
+                                      onTestKeeta = {
+                                          if (!isOverlayAllowed) startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                                          else {
+                                              CopilotoAccessibilityService.triggerTest(this@MainActivity, settings,
+                                                  RideInput(17.20, 5.4, 15, hasRiskArea = false, serviceType = "KEETA",
+                                                      destination = "Pinheiros, Rua Teodoro Sampaio", rawText = "Keeta Nova entrega"), null)
+                                              lastAnalysis = CopilotoAccessibilityService.lastAnalysis
+                                          }
+                                      },
+                                      onRateRide = { analysis, isGood ->
+                                          val key = RideCalculator.getRegionLearningKey(analysis.destination, analysis.serviceType)
+                                          prefs.recordLearnedRating(key, isGood)
+                                          val updated = RideCalculator.analyze(
+                                              RideInput(analysis.price, analysis.distanceKm, analysis.durationMin, analysis.hasRiskArea,
+                                                  analysis.hasToll, analysis.hasZonaAzul, analysis.serviceType, analysis.destination),
+                                              settings, prefs.loadLearnedRatings()
+                                          )
+                                          CopilotoAccessibilityService.lastAnalysis = updated; lastAnalysis = updated
+                                          Toast.makeText(this@MainActivity, if (isGood) "Aprendi: destino BOM!" else "Aprendi: evitar este destino!", Toast.LENGTH_SHORT).show()
+                                      },
+                                      onRejectRide = { analysis ->
+                                          prefs.recordRejectedRide(analysis); rejectedSummary = prefs.loadTodayRejectedSummary()
+                                          CopilotoAccessibilityService.lastAnalysis = null; lastAnalysis = null
+                                          Toast.makeText(this@MainActivity, "Furada registrada no diário!", Toast.LENGTH_SHORT).show()
+                                      },
+                                      onUndoLastRide = {
+                                          prefs.undoLastCompletedRide(); dailySummary = prefs.loadDailySummary()
+                                          dailyHistory = prefs.loadDailyHistory(); completedLog = prefs.loadCompletedLog()
+                                      },
+                                      onResetDay = {
+                                          prefs.resetDailySummary(); dailySummary = prefs.loadDailySummary(); dailyHistory = prefs.loadDailyHistory()
+                                          completedLog = prefs.loadCompletedLog(); rejectedSummary = prefs.loadTodayRejectedSummary()
+                                          breakAnchorMs = 0L; breakAlertDue = false
+                                      },
+                                      onStartShift = { prefs.startShift(); dailySummary = prefs.loadDailySummary(); dailyHistory = prefs.loadDailyHistory() },
+                                      onPauseShift = { prefs.pauseShift(); dailySummary = prefs.loadDailySummary(); dailyHistory = prefs.loadDailyHistory() },
+                                      onUpdateDailyGoal = { nextGoal -> val updated = settings.copy(dailyGoal = nextGoal); settings = updated; prefs.save(updated) },
+                                      onOpenAccessibility = { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+                                      onOpenOverlayPermission = { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) },
+                                      onOpenBatterySettings = { runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) } },
+                                      onOpenStats = { currentScreen = "stats" },
+                                      onOpenSettings = { currentScreen = "settings" }
+                                  )
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+          COPILOTO_EOF
+
+          mkdir -p "app/src/main/java/com/copiloto99moto/service"
+          cat <<'COPILOTO_EOF' > "app/src/main/java/com/copiloto99moto/service/AlertGuard.kt"
+          package com.copiloto99moto.service
+
+          object AlertGuard {
+              private const val COOLDOWN_MS = 8_000L
+              private const val MIN_GAP_MS = 2_500L
+              private var lastAlertAtMs: Long = 0L
+              private var lastSignature: String = ""
+
+              private val allowedPackages = setOf(
+                  "com.ifood.driver",
+                  "br.com.ifood.entregador",
+                  "com.keeta.rider",
+                  "com.keeta.driver",
+                  "com.meituan.keeta",
+                  "taxis99",
+                  "app99",
+                  "99driver",
+                  "99app",
+                  "didiglobal",
+                  "ubercab",
+                  "uber.driver"
+              )
+
+              fun isTargetApp(packageName: String?, rawText: String): Boolean {
+                  val pkg = packageName.orEmpty().lowercase()
+                  if (allowedPackages.any { pkg.contains(it) }) return true
+                  val t = rawText.lowercase()
+                  return t.contains("keeta") || t.contains("ifood") || t.contains("99 moto") || t.contains("99 food") || t.contains("coleta")
+              }
+
+              fun shouldAlert(packageName: String?, rawText: String, signature: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+                  if (signature.isBlank()) return false
+                  if (!isTargetApp(packageName, rawText)) return false
+                  if (signature == lastSignature && (nowMs - lastAlertAtMs) < COOLDOWN_MS) return false
+                  if ((nowMs - lastAlertAtMs) < MIN_GAP_MS) return false
+                  lastSignature = signature
+                  lastAlertAtMs = nowMs
+                  return true
+              }
+
+              fun reset() {
+                  lastSignature = ""
+                  lastAlertAtMs = 0L
+              }
+          }
+          COPILOTO_EOF
+
+          mkdir -p "app/src/main"
+          cat <<'COPILOTO_EOF' > "app/src/main/AndroidManifest.xml"
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <uses-permission android:name="android.permission.VIBRATE" />
+              <application
+                  android:allowBackup="true"
+                  android:label="Copiloto Moto SP"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".service.LiveScreenReaderService" android:exported="false" android:foregroundServiceType="mediaProjection" />
+                  <service android:name=".service.CopilotoAccessibilityService" android:exported="true" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          COPILOTO_EOF
+
+          cat <<'COPILOTO_EOF' > "settings.gradle.kts"
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Copiloto99Moto"
+          include(":app")
+          COPILOTO_EOF
+
+          cat <<'COPILOTO_EOF' > "build.gradle.kts"
+          plugins {
+              id("com.android.application") version "8.8.0" apply false
+              id("org.jetbrains.kotlin.android") version "2.1.0" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.1.0" apply false
+          }
+          COPILOTO_EOF
+
+          cat <<'COPILOTO_EOF' > "gradle.properties"
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          COPILOTO_EOF
+
+          cat <<'COPILOTO_EOF' > "app/build.gradle.kts"
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+          android {
+              namespace = "com.copiloto99moto"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.copiloto99moto"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 9
+                  versionName = "5.0"
+              }
+              buildFeatures { compose = true }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              val composeBom = platform("androidx.compose:compose-bom:2025.01.00")
+              implementation(composeBom)
+              implementation("androidx.core:core-ktx:1.15.0")
+              implementation("androidx.activity:activity-compose:1.10.0")
+              implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.ui:ui-tooling-preview")
+              implementation("com.google.mlkit:text-recognition:16.0.1")
+          }
+          COPILOTO_EOF
+
+      - name: Configurar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Configurar Android SDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null || true
+
+      - name: Configurar Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Gerar APK de instalação (debug)
+        run: |
+          if [ -x "./gradlew" ]; then
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          else
+            gradle assembleDebug --no-daemon --stacktrace
+          fi
+
+      - name: Disponibilizar app-debug.apk para download
+        uses: actions/upload-artifact@v4
+        with:
+          name: Copiloto99Moto-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
